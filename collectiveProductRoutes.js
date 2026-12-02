@@ -318,6 +318,76 @@ router.get('/public/products/:id', async (req, res) => {
 });
 
 /**
+ * Shared helper to insert or update a collective product in SQL Server.
+ */
+async function upsertCollectiveProduct(pool, productId, payload) {
+  const existingPublishedAt = payload.publishedAt || new Date().toISOString();
+  const record = {
+    ...payload,
+    id: productId,
+    publishedAt: existingPublishedAt
+  };
+
+  let savedToDb = false;
+  if (pool) {
+    try {
+      const jsonStr = JSON.stringify(record);
+      await pool.request()
+        .input('Id', sql.NVarChar, productId)
+        .input('ProductName', sql.NVarChar, payload.productMaster.productName || 'Unnamed')
+        .input('Category', sql.NVarChar, payload.productMaster.category || 'General')
+        .input('GradeVariant', sql.NVarChar, payload.productMaster.gradeVariant || '')
+        .input('Sku', sql.NVarChar, payload.productMaster.sku || '')
+        .input('HsnCode', sql.NVarChar, payload.productMaster.hsnCode || '')
+        .input('Status', sql.NVarChar, payload.opportunity.status || 'Open for Enquiries')
+        .input('Uom', sql.NVarChar, payload.productMaster.uom || 'MT')
+        .input('MinEnquiryQuantity', sql.Decimal(18, 2), payload.opportunity.minEnquiryQuantity || 1)
+        .input('MaxEnquiryQuantity', sql.Decimal(18, 2), payload.opportunity.maxEnquiryQuantity || null)
+        .input('EnquiryOpeningDate', sql.Date, payload.opportunity.enquiryOpeningDate || null)
+        .input('EnquiryClosingDate', sql.Date, payload.opportunity.enquiryClosingDate || null)
+        .input('ProductJson', sql.NVarChar(sql.MAX), jsonStr)
+        .query(`
+          IF EXISTS (SELECT 1 FROM CollectiveProducts WHERE Id = @Id)
+          BEGIN
+            UPDATE CollectiveProducts
+            SET ProductName = @ProductName,
+                Category = @Category,
+                GradeVariant = @GradeVariant,
+                Sku = @Sku,
+                HsnCode = @HsnCode,
+                Status = @Status,
+                Uom = @Uom,
+                MinEnquiryQuantity = @MinEnquiryQuantity,
+                MaxEnquiryQuantity = @MaxEnquiryQuantity,
+                EnquiryOpeningDate = @EnquiryOpeningDate,
+                EnquiryClosingDate = @EnquiryClosingDate,
+                ProductJson = @ProductJson,
+                UpdatedAt = GETDATE()
+            WHERE Id = @Id;
+          END
+          ELSE
+          BEGIN
+            INSERT INTO CollectiveProducts (
+              Id, ProductName, Category, GradeVariant, Sku, HsnCode, Status,
+              Uom, MinEnquiryQuantity, MaxEnquiryQuantity, EnquiryOpeningDate,
+              EnquiryClosingDate, ProductJson, CreatedAt, UpdatedAt
+            ) VALUES (
+              @Id, @ProductName, @Category, @GradeVariant, @Sku, @HsnCode, @Status,
+              @Uom, @MinEnquiryQuantity, @MaxEnquiryQuantity, @EnquiryOpeningDate,
+              @EnquiryClosingDate, @ProductJson, GETDATE(), GETDATE()
+            );
+          END
+        `);
+      savedToDb = true;
+    } catch (dbErr) {
+      console.warn('DB error writing product:', dbErr.message);
+    }
+  }
+
+  return { savedToDb, record };
+}
+
+/**
  * POST /api/admin/products
  * Saves a new product master + opportunity round into the database.
  */
@@ -333,77 +403,47 @@ router.post('/admin/products', requireAdminAuth, async (req, res) => {
 
     const pool = await poolPromise;
     const newId = payload.id || `PROD-${Date.now()}`;
-    const newRecord = {
-      id: newId,
-      publishedAt: payload.publishedAt || new Date().toISOString(),
-      ...payload
-    };
-
-    let savedToDb = false;
-    if (pool) {
-      try {
-        const jsonStr = JSON.stringify(newRecord);
-        await pool.request()
-          .input('Id', sql.NVarChar, newId)
-          .input('ProductName', sql.NVarChar, payload.productMaster.productName || 'Unnamed')
-          .input('Category', sql.NVarChar, payload.productMaster.category || 'General')
-          .input('GradeVariant', sql.NVarChar, payload.productMaster.gradeVariant || '')
-          .input('Sku', sql.NVarChar, payload.productMaster.sku || '')
-          .input('HsnCode', sql.NVarChar, payload.productMaster.hsnCode || '')
-          .input('Status', sql.NVarChar, payload.opportunity.status || 'Open for Enquiries')
-          .input('Uom', sql.NVarChar, payload.productMaster.uom || 'MT')
-          .input('MinEnquiryQuantity', sql.Decimal(18, 2), payload.opportunity.minEnquiryQuantity || 1)
-          .input('MaxEnquiryQuantity', sql.Decimal(18, 2), payload.opportunity.maxEnquiryQuantity || null)
-          .input('EnquiryOpeningDate', sql.Date, payload.opportunity.enquiryOpeningDate || null)
-          .input('EnquiryClosingDate', sql.Date, payload.opportunity.enquiryClosingDate || null)
-          .input('ProductJson', sql.NVarChar(sql.MAX), jsonStr)
-          .query(`
-            IF EXISTS (SELECT 1 FROM CollectiveProducts WHERE Id = @Id)
-            BEGIN
-              UPDATE CollectiveProducts
-              SET ProductName = @ProductName,
-                  Category = @Category,
-                  GradeVariant = @GradeVariant,
-                  Sku = @Sku,
-                  HsnCode = @HsnCode,
-                  Status = @Status,
-                  Uom = @Uom,
-                  MinEnquiryQuantity = @MinEnquiryQuantity,
-                  MaxEnquiryQuantity = @MaxEnquiryQuantity,
-                  EnquiryOpeningDate = @EnquiryOpeningDate,
-                  EnquiryClosingDate = @EnquiryClosingDate,
-                  ProductJson = @ProductJson,
-                  UpdatedAt = GETDATE()
-              WHERE Id = @Id;
-            END
-            ELSE
-            BEGIN
-              INSERT INTO CollectiveProducts (
-                Id, ProductName, Category, GradeVariant, Sku, HsnCode, Status,
-                Uom, MinEnquiryQuantity, MaxEnquiryQuantity, EnquiryOpeningDate,
-                EnquiryClosingDate, ProductJson, CreatedAt, UpdatedAt
-              ) VALUES (
-                @Id, @ProductName, @Category, @GradeVariant, @Sku, @HsnCode, @Status,
-                @Uom, @MinEnquiryQuantity, @MaxEnquiryQuantity, @EnquiryOpeningDate,
-                @EnquiryClosingDate, @ProductJson, GETDATE(), GETDATE()
-              );
-            END
-          `);
-        savedToDb = true;
-      } catch (dbErr) {
-        console.warn('DB error writing product:', dbErr.message);
-      }
-    }
+    const { savedToDb, record } = await upsertCollectiveProduct(pool, newId, payload);
 
     return res.status(201).json({
       success: true,
       message: 'Product successfully published.',
       savedToDb,
-      data: newRecord
+      data: record
     });
   } catch (err) {
     console.error('Error saving product:', err);
     return res.status(500).json({ success: false, message: 'Failed to save product. Please try again.' });
+  }
+});
+
+/**
+ * PUT /api/admin/products/:id
+ * Updates an existing collective buy product master + opportunity round.
+ */
+router.put('/admin/products/:id', requireAdminAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const payload = req.body;
+    if (!id || !payload || !payload.productMaster || !payload.opportunity) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid product update payload. Product ID, product master, and opportunity details are required.'
+      });
+    }
+
+    const pool = await poolPromise;
+    const { savedToDb, record } = await upsertCollectiveProduct(pool, id, payload);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Product updated successfully.',
+      savedToDb,
+      data: record
+    });
+  } catch (err) {
+    console.error('Error updating product:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update product. Please try again.' });
   }
 });
 

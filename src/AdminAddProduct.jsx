@@ -41,9 +41,74 @@ import {
   ArrowUpRight,
 
   Award,
-  ShieldCheck
+  ShieldCheck,
+  Pencil
 } from 'lucide-react';
 import './AdminAddProduct.css';
+
+// Initial empty state for Add/Edit Product form
+const INITIAL_FORM_DATA = {
+  // 1. Basic details
+  productName: '',
+  category: '',
+  gradeVariant: '',
+  sku: '',
+  hsnCode: '',
+  shortDescription: '',
+  primaryImage: null,
+  additionalImages: [],
+
+  // 2. Specifications
+  specifications: [],
+  applicationEndUse: '',
+  packagingType: '',
+  tdsDocument: null,
+
+  // 3. Quantity and units
+  uom: 'MT',
+  minEnquiryQuantity: '',
+  maxEnquiryQuantity: '',
+
+  // 4. Sourcing
+  sourcingOptions: ['Domestic'],
+  allowedImportOrigins: [],
+  defaultDeliveryWindow: '',
+
+  // 5. Enquiry window
+  opportunityStatus: 'Open for Enquiries',
+  enquiryOpeningDate: '',
+  enquiryClosingDate: '',
+
+  // 6. Public display and visibility
+  showOnHomepage: true,
+  showEnquiryCountPublicly: false,
+  showAggregateDemandPublicly: false,
+  showToSuppliers: false,
+  eligibleSuppliers: [],
+  displayOrder: 1,
+
+  // 7. Commercial settings (Admin only)
+  successFeeDomesticPercent: '',
+  successFeeImportPercent: '',
+  feeNotes: '',
+  internalNotes: '',
+
+  // 8. SEO
+  seoTitle: '',
+  seoDescription: ''
+};
+
+// Format ISO / SQL Date strings into YYYY-MM-DD for HTML <input type="date">
+const formatDateForInput = (value) => {
+  if (!value) return '';
+  const str = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+    return str.slice(0, 10);
+  }
+  const parsed = new Date(str);
+  if (Number.isNaN(parsed.getTime())) return '';
+  return parsed.toISOString().slice(0, 10);
+};
 
 // Sample categories for industrial MSME raw materials
 const CATEGORIES = [
@@ -81,15 +146,15 @@ export default function AdminAddProduct({ initialTab }) {
 
   // Determine initial active view: 'dashboard' | 'form' | 'table' | 'enquiries'
   const getTabFromLocation = useCallback(() => {
-    if (initialTab) return initialTab;
     const path = (location.pathname || '').toLowerCase();
-    if (path.includes('dashboard')) return 'dashboard';
-    if (path.includes('enquiries') || path.includes('collective-enquiries')) return 'enquiries';
     const params = new URLSearchParams(location.search || '');
     const tabParam = params.get('tab');
     if (tabParam && ['dashboard', 'form', 'table', 'enquiries'].includes(tabParam)) return tabParam;
-    if (path.includes('products') && !path.includes('/add')) return 'table';
+    if (path.includes('dashboard')) return 'dashboard';
+    if (path.includes('enquiries') || path.includes('collective-enquiries')) return 'enquiries';
     if (path.includes('/add')) return 'form';
+    if (path.includes('products')) return 'table';
+    if (initialTab) return initialTab;
     return 'dashboard';
   }, [initialTab, location.pathname, location.search]);
 
@@ -103,6 +168,8 @@ export default function AdminAddProduct({ initialTab }) {
   const [tableCategoryFilter, setTableCategoryFilter] = useState('All');
   const [productViewMode, setProductViewMode] = useState('table'); // 'table' | 'cards'
   const [selectedProductForDetail, setSelectedProductForDetail] = useState(null);
+  const [editingProductId, setEditingProductId] = useState(null);
+  const [editingProductSnapshot, setEditingProductSnapshot] = useState(null);
 
   // Collective Enquiries state
   const [enquiries, setEnquiries] = useState([]);
@@ -134,56 +201,7 @@ export default function AdminAddProduct({ initialTab }) {
   const [isDraggingImage, setIsDraggingImage] = useState(false);
 
   // Form State (no pre-entered dummy data)
-  const [formData, setFormData] = useState({
-    // 1. Basic details
-    productName: '',
-    category: '',
-    gradeVariant: '',
-    sku: '',
-    hsnCode: '',
-    shortDescription: '',
-    primaryImage: null, // { name: '', size: '', url: '' }
-    additionalImages: [], // array of { name: '', size: '', url: '' }
-
-    // 2. Specifications (starts empty, no pre-entered values)
-    specifications: [],
-    applicationEndUse: '',
-    packagingType: '',
-    tdsDocument: null, // { name: '', size: '', url: '' }
-
-    // 3. Quantity and units
-    uom: 'MT', // 'MT' | 'kg'
-    minEnquiryQuantity: '',
-    maxEnquiryQuantity: '',
-
-    // 4. Sourcing
-    sourcingOptions: ['Domestic'], // 'Domestic' and/or 'Import'
-    allowedImportOrigins: [],
-    defaultDeliveryWindow: '',
-
-    // 5. Enquiry window
-    opportunityStatus: 'Open for Enquiries', // 'Upcoming' | 'Open for Enquiries' | 'Closing Soon' | 'Closed'
-    enquiryOpeningDate: '',
-    enquiryClosingDate: '',
-
-    // 6. Public display and visibility
-    showOnHomepage: true,
-    showEnquiryCountPublicly: false,
-    showAggregateDemandPublicly: false,
-    showToSuppliers: false,
-    eligibleSuppliers: [],
-    displayOrder: 1,
-
-    // 7. Commercial settings (Admin only)
-    successFeeDomesticPercent: '',
-    successFeeImportPercent: '',
-    feeNotes: '',
-    internalNotes: '',
-
-    // 8. SEO
-    seoTitle: '',
-    seoDescription: ''
-  });
+  const [formData, setFormData] = useState(() => ({ ...INITIAL_FORM_DATA }));
 
   // Notification helper
   const showToast = (message, type = 'success') => {
@@ -486,21 +504,125 @@ export default function AdminAddProduct({ initialTab }) {
     }
   }, [getTabFromLocation, loadSupplyMetrics]);
 
+  // Reset form to clean empty Add state
+  const resetToEmptyForm = useCallback(() => {
+    setEditingProductId(null);
+    setEditingProductSnapshot(null);
+    setFormData({ ...INITIAL_FORM_DATA });
+    setHasAttemptedSubmit(false);
+    setIsDirty(false);
+  }, []);
+
+  // Populate form from an existing product and open Edit mode
+  const handleStartEditProduct = (product) => {
+    if (!product) return;
+    const pm = product.productMaster || {};
+    const opp = product.opportunity || {};
+    const vis = opp.visibility || {};
+    const comm = opp.commercial || {};
+    const seo = opp.seo || {};
+
+    const rawUom = (pm.uom || product.uom || 'MT').trim();
+    const matchedUom =
+      uomOptions.find((u) => u.toLowerCase() === rawUom.toLowerCase()) || rawUom || 'MT';
+
+    const rawImg =
+      pm.primaryImage?.url
+        ? pm.primaryImage
+        : product.primaryImage?.url
+          ? product.primaryImage
+          : product.image
+            ? { name: 'Current Product Image', size: 'Saved', url: product.image }
+            : null;
+
+    setSelectedProductForDetail(null);
+    setEditingProductId(product.id);
+    setEditingProductSnapshot(product);
+    setHasAttemptedSubmit(false);
+    setIsDirty(false);
+
+    setFormData({
+      productName: pm.productName || product.productName || '',
+      category: pm.category || product.category || '',
+      gradeVariant: pm.gradeVariant || product.gradeVariant || '',
+      sku: pm.sku || product.sku || '',
+      hsnCode: pm.hsnCode || product.hsnCode || '',
+      shortDescription: pm.shortDescription || product.shortDescription || '',
+      primaryImage: rawImg,
+      additionalImages: Array.isArray(pm.additionalImages) ? pm.additionalImages : [],
+
+      specifications: Array.isArray(pm.specifications) ? pm.specifications : [],
+      applicationEndUse: pm.applicationEndUse || product.applicationEndUse || '',
+      packagingType: pm.packagingType || product.packagingType || '',
+      tdsDocument: pm.tdsDocument || null,
+
+      uom: matchedUom,
+      minEnquiryQuantity:
+        opp.minEnquiryQuantity !== null && opp.minEnquiryQuantity !== undefined
+          ? String(opp.minEnquiryQuantity)
+          : product.minEnquiryQuantity !== null && product.minEnquiryQuantity !== undefined
+            ? String(product.minEnquiryQuantity)
+            : '',
+      maxEnquiryQuantity:
+        opp.maxEnquiryQuantity !== null && opp.maxEnquiryQuantity !== undefined
+          ? String(opp.maxEnquiryQuantity)
+          : product.maxEnquiryQuantity !== null && product.maxEnquiryQuantity !== undefined
+            ? String(product.maxEnquiryQuantity)
+            : '',
+
+      sourcingOptions:
+        Array.isArray(opp.sourcingOptions) && opp.sourcingOptions.length > 0
+          ? opp.sourcingOptions
+          : ['Domestic'],
+      allowedImportOrigins: Array.isArray(opp.allowedImportOrigins) ? opp.allowedImportOrigins : [],
+      defaultDeliveryWindow: opp.defaultDeliveryWindow || product.defaultDeliveryWindow || '',
+
+      opportunityStatus: opp.status || product.opportunityStatus || product.status || 'Open for Enquiries',
+      enquiryOpeningDate: formatDateForInput(opp.enquiryOpeningDate || product.enquiryOpeningDate),
+      enquiryClosingDate: formatDateForInput(opp.enquiryClosingDate || product.enquiryClosingDate),
+
+      showOnHomepage: vis.showOnHomepage !== undefined ? vis.showOnHomepage : true,
+      showEnquiryCountPublicly: Boolean(vis.showEnquiryCountPublicly),
+      showAggregateDemandPublicly: Boolean(vis.showAggregateDemandPublicly),
+      showToSuppliers: Boolean(vis.showToSuppliers),
+      eligibleSuppliers: Array.isArray(vis.eligibleSuppliers) ? vis.eligibleSuppliers : [],
+      displayOrder: vis.displayOrder !== undefined ? vis.displayOrder : 1,
+
+      successFeeDomesticPercent: comm.successFeeDomesticPercent || '',
+      successFeeImportPercent: comm.successFeeImportPercent || '',
+      feeNotes: comm.feeNotes || '',
+      internalNotes: comm.internalNotes || '',
+
+      seoTitle: seo.title || '',
+      seoDescription: seo.description || ''
+    });
+
+    setActiveAdminTab('form');
+    navigate('/admin/products/add', { replace: false });
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
   // Tab switch handler with URL synchronization
   const switchTab = (tab) => {
     setActiveAdminTab(tab);
     if (tab === 'dashboard') {
+      resetToEmptyForm();
       loadDbProducts();
       loadEnquiries();
       loadSupplyMetrics();
       navigate('/admin/dashboard', { replace: false });
     } else if (tab === 'enquiries') {
+      resetToEmptyForm();
       loadEnquiries();
       navigate('/admin/collective-enquiries', { replace: false });
     } else if (tab === 'table') {
+      resetToEmptyForm();
       loadDbProducts();
       navigate('/admin/products', { replace: false });
     } else {
+      resetToEmptyForm();
       navigate('/admin/products/add', { replace: false });
     }
   };
@@ -660,6 +782,7 @@ export default function AdminAddProduct({ initialTab }) {
     if (!nameMatch || !gradeMatch) return null;
 
     const exists = dbProducts.some((item) => {
+      if (editingProductId && item.id === editingProductId) return false;
       const pm = item.productMaster || {};
       return (pm.productName || '').toLowerCase() === nameMatch &&
         (pm.gradeVariant || '').toLowerCase() === gradeMatch;
@@ -669,7 +792,7 @@ export default function AdminAddProduct({ initialTab }) {
       return `Notice: A product record for "${formData.productName} (${formData.gradeVariant})" already exists in the database. Publishing will update or add a new round.`;
     }
     return null;
-  }, [formData.productName, formData.gradeVariant, dbProducts]);
+  }, [formData.productName, formData.gradeVariant, dbProducts, editingProductId]);
 
   // Form Completion Percentage (aligned with active form fields)
   const completionPercentage = useMemo(() => {
@@ -765,25 +888,35 @@ export default function AdminAddProduct({ initialTab }) {
     setHasAttemptedSubmit(true);
 
     if (!isValid) {
-      showToast('Please fix all highlighted errors before publishing.', 'error');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      showToast('Please fix all highlighted errors before saving.', 'error');
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
       return;
     }
 
     setIsSubmitting(true);
-    const newId = `PROD-${Date.now()}`;
-    const newProductRecord = {
-      id: newId,
-      publishedAt: new Date().toISOString(),
+    const isEditing = Boolean(editingProductId);
+    const targetId = isEditing ? editingProductId : `PROD-${Date.now()}`;
+    const productRecord = {
+      id: targetId,
+      publishedAt: isEditing
+        ? (editingProductSnapshot?.publishedAt || new Date().toISOString())
+        : new Date().toISOString(),
       ...formattedPayload
     };
 
-    // Post to backend database
+    const endpoint = isEditing
+      ? `/api/admin/products/${encodeURIComponent(editingProductId)}`
+      : '/api/admin/products';
+    const method = isEditing ? 'PUT' : 'POST';
+
+    // Post / Put to backend database
     try {
-      const response = await fetch('/api/admin/products', {
-        method: 'POST',
+      const response = await fetch(endpoint, {
+        method,
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(newProductRecord)
+        body: JSON.stringify(productRecord)
       });
       const result = await response.json();
       setIsSubmitting(false);
@@ -795,12 +928,16 @@ export default function AdminAddProduct({ initialTab }) {
           localStorage.removeItem('s5m_published_products');
         } catch (err) { }
 
-        setIsDirty(false);
-        showToast(result.message || 'Product published successfully!', 'success');
+        showToast(
+          result.message || (isEditing ? 'Product updated successfully!' : 'Product published successfully!'),
+          'success'
+        );
+        resetToEmptyForm();
         loadDbProducts();
-        setTimeout(() => switchTab('table'), 1200);
+        setActiveAdminTab('table');
+        navigate('/admin/products', { replace: false });
       } else {
-        showToast(result.message || 'Failed to publish product. Please verify inputs and try again.', 'error');
+        showToast(result.message || 'Failed to save product. Please verify inputs and try again.', 'error');
       }
     } catch (apiErr) {
       console.error('Backend API dispatch error:', apiErr);
@@ -812,6 +949,8 @@ export default function AdminAddProduct({ initialTab }) {
   const handleCancelClick = () => {
     if (isDirty) {
       setShowCancelModal(true);
+    } else if (editingProductId) {
+      switchTab('table');
     } else {
       navigate('/admin');
     }
@@ -888,7 +1027,12 @@ export default function AdminAddProduct({ initialTab }) {
                 type="button"
                 onClick={() => {
                   setShowCancelModal(false);
-                  navigate('/admin');
+                  if (editingProductId) {
+                    switchTab('table');
+                  } else {
+                    resetToEmptyForm();
+                    navigate('/admin');
+                  }
                 }}
                 className="px-4 py-2 text-sm font-medium text-white bg-rose-600 hover:bg-rose-700 rounded-md shadow-sm transition-colors"
               >
@@ -1387,14 +1531,14 @@ export default function AdminAddProduct({ initialTab }) {
                     onClick={handlePublish}
                     disabled={isSubmitting}
                     className="b2b-btn-primary text-xs sm:text-sm !min-h-[38px] !py-1.5 !px-4"
-                    title="Publish product"
+                    title={editingProductId ? 'Save product changes' : 'Publish product'}
                   >
                     {isSubmitting ? (
                       <span className="inline-block animate-spin mr-1">⌛</span>
                     ) : (
                       <Check className="w-4 h-4" />
                     )}
-                    <span>Publish Product</span>
+                    <span>{editingProductId ? 'Save Changes' : 'Publish Product'}</span>
                   </button>
                 </>
               ) : null}
@@ -1411,7 +1555,7 @@ export default function AdminAddProduct({ initialTab }) {
                 : 'border-transparent text-slate-500 hover:text-slate-700'
                 }`}
             >
-              Add Product Form ({completionPercentage}%)
+              {editingProductId ? 'Edit Product Form' : 'Add Product Form'} ({completionPercentage}%)
             </button>
             <button
               type="button"
@@ -1444,7 +1588,9 @@ export default function AdminAddProduct({ initialTab }) {
                   {activeAdminTab === 'dashboard'
                     ? 'Overview of collective buying catalogue, pooling rounds, and buyer demands.'
                     : activeAdminTab === 'form'
-                      ? 'Create a product listing and set requirements for collective buying.'
+                      ? (editingProductId
+                        ? `Editing collective buy product: ${formData.productName || editingProductId}`
+                        : 'Create a product listing and set requirements for collective buying.')
                       : activeAdminTab === 'table'
                         ? 'View and manage all active collective buy products.'
                         : 'Review and manage incoming buyer requirements and volume requests.'}
@@ -1887,18 +2033,37 @@ export default function AdminAddProduct({ initialTab }) {
                 <div className={`lg:col-span-8 ${mobileTab === 'preview' ? 'hidden lg:block' : 'block'}`}>
                   <form onSubmit={handlePublish} noValidate className="b2b-card p-5 space-y-4">
                     {/* Single Form Header */}
-                    <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
                       <div>
-                        <h2 id="section-basic-details" className="text-base font-bold text-[#0F2A47]">
-                          Add Collective Buy Product
-                        </h2>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h2 id="section-basic-details" className="text-base font-bold text-[#0F2A47]">
+                            {editingProductId ? 'Edit Collective Buy Product' : 'Add Collective Buy Product'}
+                          </h2>
+                          {editingProductId && (
+                            <span className="text-[11px] font-mono font-semibold bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded">
+                              ID: {editingProductId}
+                            </span>
+                          )}
+                        </div>
                         <p className="text-xs text-slate-500 mt-0.5">
                           Catalogue identity, UOM &amp; quantity limits, sourcing channels, and enquiry window.
                         </p>
                       </div>
-                      <span className="text-[11px] font-medium text-rose-600 whitespace-nowrap">
-                        * Required
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {editingProductId && (
+                          <button
+                            type="button"
+                            onClick={handleCancelClick}
+                            className="text-xs font-semibold text-[#0E7C86] hover:underline flex items-center gap-1"
+                          >
+                            <ArrowLeft className="w-3.5 h-3.5" />
+                            <span>Back to Products</span>
+                          </button>
+                        )}
+                        <span className="text-[11px] font-medium text-rose-600 whitespace-nowrap">
+                          * Required
+                        </span>
+                      </div>
                     </div>
 
                     {/* Validation Summary Banner when submitted with missing fields */}
@@ -1947,6 +2112,9 @@ export default function AdminAddProduct({ initialTab }) {
                           <option value="">
                             {loadingCategories ? '-- Loading Categories... --' : '-- Select Category --'}
                           </option>
+                          {formData.category && !categories.includes(formData.category) && (
+                            <option value={formData.category}>{formData.category}</option>
+                          )}
                           {categories.map((cat) => (
                             <option key={cat} value={cat}>
                               {cat}
@@ -2348,14 +2516,16 @@ export default function AdminAddProduct({ initialTab }) {
                       </button>
 
                       <div className="flex items-center gap-2.5 w-full sm:w-auto">
-                        <button
-                          type="button"
-                          onClick={handleSaveDraft}
-                          disabled={isSubmitting}
-                          className="b2b-btn-secondary flex-1 sm:flex-initial"
-                        >
-                          Save Draft
-                        </button>
+                        {!editingProductId && (
+                          <button
+                            type="button"
+                            onClick={handleSaveDraft}
+                            disabled={isSubmitting}
+                            className="b2b-btn-secondary flex-1 sm:flex-initial"
+                          >
+                            Save Draft
+                          </button>
+                        )}
 
                         <button
                           type="submit"
@@ -2367,7 +2537,7 @@ export default function AdminAddProduct({ initialTab }) {
                           ) : (
                             <Check className="w-4 h-4" />
                           )}
-                          <span>Publish Product</span>
+                          <span>{editingProductId ? 'Save Changes' : 'Publish Product'}</span>
                         </button>
                       </div>
                     </div>
@@ -2775,6 +2945,16 @@ export default function AdminAddProduct({ initialTab }) {
 
                                 <button
                                   type="button"
+                                  onClick={() => handleStartEditProduct(p)}
+                                  className="px-2.5 py-1.5 text-amber-700 bg-amber-50 hover:bg-amber-100 rounded border border-amber-200 transition-colors flex items-center gap-1 text-xs font-semibold"
+                                  title="Edit Product"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                  <span>Edit</span>
+                                </button>
+
+                                <button
+                                  type="button"
                                   onClick={() => window.open(`/collective-buying-opportunities`, '_blank')}
                                   className="p-1.5 text-slate-500 hover:text-[#0E7C86] hover:bg-white rounded border border-transparent hover:border-slate-200 transition-colors"
                                   title="Open Public Showcase"
@@ -2887,6 +3067,15 @@ export default function AdminAddProduct({ initialTab }) {
                                     >
                                       <Eye className="w-3.5 h-3.5" />
                                       <span>View</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStartEditProduct(p)}
+                                      className="px-2 py-1 text-amber-700 bg-amber-50 hover:bg-amber-100 rounded border border-amber-200 transition-colors flex items-center gap-1 text-xs font-semibold"
+                                      title="Edit Product"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                      <span>Edit</span>
                                     </button>
                                     <button
                                       type="button"
@@ -3395,13 +3584,22 @@ export default function AdminAddProduct({ initialTab }) {
               <span className="text-[11px] text-slate-400 font-mono">
                 Product ID: {selectedProductForDetail.id}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setSelectedProductForDetail(null)}
                   className="b2b-btn-secondary text-xs !py-1.5 !px-3"
                 >
                   Close
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleStartEditProduct(selectedProductForDetail)}
+                  className="px-3 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-lg border border-amber-200 transition-colors flex items-center gap-1.5"
+                  title="Edit this product"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit Product</span>
                 </button>
                 <button
                   type="button"
