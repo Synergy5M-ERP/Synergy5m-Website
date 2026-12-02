@@ -24,6 +24,17 @@ import {
 } from 'lucide-react';
 import './VendorSupplyOfferForm.css';
 
+const STANDARD_PACKAGING_TYPES = [
+  'Standard 25kg HDPE Bags',
+  '50kg Bags on Pallets',
+  '1 MT Jumbo Bag (FIBC)',
+  '200L Steel Drums',
+  'Bulk Tanker Dispatch',
+  'Corrugated Master Cartons'
+];
+const CUSTOM_PACKAGING_OPTION = '__CUSTOM__';
+const CUSTOM_PACKAGING_STORAGE_KEY = 's5m_custom_packaging_types';
+
 export default function VendorSupplyOfferForm() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -150,6 +161,54 @@ export default function VendorSupplyOfferForm() {
   const [submittedOffer, setSubmittedOffer] = useState(null);
   const [toastMessage, setToastMessage] = useState(null);
   const [formErrors, setFormErrors] = useState({});
+  const [customPackagingTypes, setCustomPackagingTypes] = useState(() => {
+    try {
+      const saved = localStorage.getItem(CUSTOM_PACKAGING_STORAGE_KEY);
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string' && v.trim()) : [];
+    } catch (e) {
+      return [];
+    }
+  });
+  const [isAddingCustomPackaging, setIsAddingCustomPackaging] = useState(false);
+  const [customPackagingInput, setCustomPackagingInput] = useState('');
+
+  const packagingOptions = useMemo(() => {
+    const merged = [...STANDARD_PACKAGING_TYPES, ...customPackagingTypes];
+    if (formData.packagingType && !merged.some((opt) => opt.toLowerCase() === formData.packagingType.toLowerCase())) {
+      merged.push(formData.packagingType);
+    }
+    return merged;
+  }, [customPackagingTypes, formData.packagingType]);
+
+  const handleAddCustomPackaging = () => {
+    const trimmed = customPackagingInput.trim();
+    if (!trimmed) {
+      setFormErrors((prev) => ({ ...prev, packagingType: 'Please enter a custom packaging type name.' }));
+      return;
+    }
+
+    const existing = packagingOptions.find((opt) => opt.toLowerCase() === trimmed.toLowerCase());
+    const finalValue = existing || trimmed;
+
+    if (!existing) {
+      const updated = [...customPackagingTypes, trimmed];
+      setCustomPackagingTypes(updated);
+      try {
+        localStorage.setItem(CUSTOM_PACKAGING_STORAGE_KEY, JSON.stringify(updated));
+      } catch (e) { }
+    }
+
+    handleInputChange('packagingType', finalValue);
+    setCustomPackagingInput('');
+    setIsAddingCustomPackaging(false);
+    setFormErrors((prev) => {
+      if (!prev.packagingType) return prev;
+      const next = { ...prev };
+      delete next.packagingType;
+      return next;
+    });
+  };
 
   // Show temporary toast notification
   const triggerToast = (msg, type = 'success') => {
@@ -531,6 +590,15 @@ export default function VendorSupplyOfferForm() {
     const moqNum = parseFloat(formData.moq);
     if (isNaN(moqNum) || moqNum < 0) errors.moq = 'MOQ cannot be negative.';
 
+    if (isAddingCustomPackaging) {
+      const typedCustom = customPackagingInput.trim();
+      if (typedCustom) {
+        handleAddCustomPackaging();
+      } else {
+        errors.packagingType = 'Please enter a custom packaging type or cancel to pick an existing option.';
+      }
+    }
+
     // Platform Fee validation (Compulsory)
     const platformFeeNum = parseFloat(formData.otherChargesValue);
     if (isNaN(platformFeeNum) || platformFeeNum <= 0) {
@@ -598,6 +666,9 @@ export default function VendorSupplyOfferForm() {
       freightIncluded: formData.freightIncluded,
       freightCharges: calculations.freightAmt,
       otherCharges: calculations.otherChargesAmt,
+      otherChargesType: formData.otherChargesType,
+      otherChargesValue: parseFloat(formData.otherChargesValue) || 0,
+      otherChargesPerUnit: calculations.otherChargesPerUnit,
       totalBasicAmount: calculations.basicAmount,
       estimatedTotalValue: calculations.grandTotal,
       deliveryLeadTimeDays: parseInt(formData.deliveryLeadTime, 10) || null,
@@ -1443,19 +1514,82 @@ export default function VendorSupplyOfferForm() {
                   </div>
 
                   <div className="syn-form-group">
-                    <label className="syn-input-label">Packaging Type</label>
+                    <label htmlFor="packagingTypeSelect" className="syn-input-label">Packaging Type</label>
                     <select
-                      className="syn-select"
-                      value={formData.packagingType}
-                      onChange={(e) => handleInputChange('packagingType', e.target.value)}
+                      id="packagingTypeSelect"
+                      className={`syn-select ${formErrors.packagingType ? 'syn-error' : ''}`}
+                      value={isAddingCustomPackaging ? CUSTOM_PACKAGING_OPTION : formData.packagingType}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === CUSTOM_PACKAGING_OPTION) {
+                          setIsAddingCustomPackaging(true);
+                          setCustomPackagingInput('');
+                        } else {
+                          setIsAddingCustomPackaging(false);
+                          setCustomPackagingInput('');
+                          handleInputChange('packagingType', val);
+                        }
+                      }}
                     >
-                      <option value="Standard 25kg HDPE Bags">Standard 25kg HDPE Bags</option>
-                      <option value="50kg Bags on Pallets">50kg Bags on Pallets</option>
-                      <option value="1 MT Jumbo Bag (FIBC)">1 MT Jumbo Bag (FIBC)</option>
-                      <option value="200L Steel Drums">200L Steel Drums</option>
-                      <option value="Bulk Tanker Dispatch">Bulk Tanker Dispatch</option>
-                      <option value="Corrugated Master Cartons">Corrugated Master Cartons</option>
+                      {packagingOptions.map((opt) => (
+                        <option key={opt} value={opt}>{opt}</option>
+                      ))}
+                      <option value={CUSTOM_PACKAGING_OPTION}>+ Add Custom Packaging Type...</option>
                     </select>
+
+                    {isAddingCustomPackaging && (
+                      <div style={{ display: 'flex', gap: '6px', marginTop: '8px', alignItems: 'center' }}>
+                        <input
+                          type="text"
+                          className={`syn-input ${formErrors.packagingType ? 'syn-error' : ''}`}
+                          placeholder="Enter custom packaging (e.g. 50L HDPE Carboys)"
+                          value={customPackagingInput}
+                          aria-label="Custom Packaging Type"
+                          onChange={(e) => {
+                            setCustomPackagingInput(e.target.value);
+                            if (formErrors.packagingType) {
+                              setFormErrors((prev) => ({ ...prev, packagingType: undefined }));
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddCustomPackaging();
+                            } else if (e.key === 'Escape') {
+                              setIsAddingCustomPackaging(false);
+                              setCustomPackagingInput('');
+                            }
+                          }}
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddCustomPackaging}
+                          className="syn-btn syn-btn-primary"
+                          style={{ padding: '8px 12px', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                        >
+                          <Plus size={14} /> Add
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsAddingCustomPackaging(false);
+                            setCustomPackagingInput('');
+                            setFormErrors((prev) => ({ ...prev, packagingType: undefined }));
+                          }}
+                          className="syn-btn syn-btn-secondary"
+                          style={{ padding: '8px 10px' }}
+                          title="Cancel custom packaging"
+                          aria-label="Cancel custom packaging"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    )}
+
+                    {formErrors.packagingType && (
+                      <span className="syn-error-msg">{formErrors.packagingType}</span>
+                    )}
                   </div>
                 </div>
               </div>

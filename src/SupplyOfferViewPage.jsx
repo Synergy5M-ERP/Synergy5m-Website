@@ -19,6 +19,7 @@ import {
   ExternalLink
 } from 'lucide-react';
 import './SupplyOfferViewPage.css';
+import { computeOfferValuationBreakdown } from './utils/offerValuation';
 
 export default function SupplyOfferViewPage() {
   const [searchParams] = useSearchParams();
@@ -177,7 +178,8 @@ export default function SupplyOfferViewPage() {
   }
 
   const currencySymbol = quote.Currency === 'USD' ? '$' : (quote.Currency === 'EUR' ? '€' : (quote.Currency === 'AED' ? 'AED ' : '₹'));
-  const effectiveUnitRate = Number(quote.OfferedUnitPrice || 0) + Number(quote.OtherCharges || 0);
+  const valuation = computeOfferValuationBreakdown(quote);
+  const fmtMoney = (val) => `${currencySymbol}${Number(val || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
   const handleReviseOffer = () => {
     if (!quote) return;
@@ -472,8 +474,8 @@ export default function SupplyOfferViewPage() {
             <table className="sov-pricing-table">
               <thead>
                 <tr>
-                  <th>Item / Component Description</th>
-                  <th style={{ textAlign: 'center' }}>Price Basis</th>
+                  <th>Component</th>
+                  <th style={{ textAlign: 'center' }}>Rate / Parameter</th>
                   <th style={{ textAlign: 'right' }}>Unit Rate ({quote.Uom || 'MT'})</th>
                   <th style={{ textAlign: 'right' }}>Total Value ({currencySymbol})</th>
                 </tr>
@@ -481,73 +483,97 @@ export default function SupplyOfferViewPage() {
               <tbody>
                 <tr>
                   <td>
-                    <strong>Base Unit Price</strong>
-                    <div className="sov-td-desc">Agreed per-unit material supply quotation</div>
+                    <strong>Offered Unit Price ({quote.PriceBasis || 'FOR Destination'})</strong>
+                    <div className="sov-td-desc">
+                      Base material supply rate × {valuation.offeredQty} {quote.Uom || 'MT'}
+                    </div>
                   </td>
                   <td style={{ textAlign: 'center' }}>{quote.PriceBasis || 'FOR Destination'}</td>
                   <td style={{ textAlign: 'right', fontFamily: 'monospace' }}>
-                    {currencySymbol}{Number(quote.OfferedUnitPrice || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                    {fmtMoney(valuation.baseUnitPrice)}
                   </td>
                   <td style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: 'bold' }}>
-                    {currencySymbol}{Number(quote.TotalBasicAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                    {fmtMoney(valuation.basicAmountTotal)}
                   </td>
                 </tr>
 
-                {Number(quote.OtherCharges) > 0 && (
+                {valuation.platformFeeTotal > 0 && (
                   <tr>
                     <td>
-                      <strong>Platform Fee (Per Unit)</strong>
-                      <div className="sov-td-desc">Handling, documentation, or fixed ancillary cost added to base unit rate</div>
+                      <strong>Platform Fee</strong>
+                      <div className="sov-td-desc">
+                        Synergy5M procurement facilitation charge ({fmtMoney(valuation.platformFeePerUnit)}/{quote.Uom || 'MT'} × {valuation.offeredQty} {quote.Uom || 'MT'})
+                      </div>
                     </td>
-                    <td style={{ textAlign: 'center' }}>Per Unit</td>
+                    <td style={{ textAlign: 'center' }}>
+                      {fmtMoney(valuation.platformFeePerUnit)} / {quote.Uom || 'MT'}
+                    </td>
                     <td style={{ textAlign: 'right', fontFamily: 'monospace' }}>
-                      {currencySymbol}{Number(quote.OtherCharges).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                      {fmtMoney(valuation.platformFeePerUnit)}
                     </td>
-                    <td style={{ textAlign: 'right', color: '#64748b' }}>
-                      Effective: {currencySymbol}{effectiveUnitRate.toLocaleString('en-IN', { minimumFractionDigits: 2 })}/{quote.Uom || 'MT'}
+                    <td style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: 'bold' }}>
+                      {fmtMoney(valuation.platformFeeTotal)}
                     </td>
                   </tr>
                 )}
 
                 <tr>
                   <td>
-                    <strong>GST / Applicable Indirect Tax</strong>
-                    <div className="sov-td-desc">Tax Rate: {quote.GstRate || '18%'}</div>
+                    <strong>Freight / Transportation</strong>
+                    <div className="sov-td-desc">
+                      {valuation.freightIncluded
+                        ? 'Included in Unit Price (No extra freight charged)'
+                        : (valuation.freightExtraTotal > 0 ? 'Separate freight charge added to subtotal' : 'To be billed extra at actuals')}
+                    </div>
                   </td>
-                  <td style={{ textAlign: 'center' }}>{quote.GstRate || '18%'}</td>
-                  <td style={{ textAlign: 'right', color: '#64748b' }}>-</td>
+                  <td style={{ textAlign: 'center' }}>{valuation.freightIncluded ? 'Included' : 'Extra'}</td>
+                  <td style={{ textAlign: 'right', fontFamily: 'monospace', color: '#64748b' }}>
+                    {valuation.freightIncluded ? 'Included' : fmtMoney(valuation.freightExtraPerUnit)}
+                  </td>
                   <td style={{ textAlign: 'right', fontFamily: 'monospace' }}>
-                    {currencySymbol}{Number(quote.GstAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                    {valuation.freightIncluded ? `${currencySymbol}0.00 (Included)` : fmtMoney(valuation.freightExtraTotal)}
+                  </td>
+                </tr>
+
+                <tr style={{ backgroundColor: '#f8fafc' }}>
+                  <td>
+                    <strong>Subtotal (Taxable Value — Excl. GST)</strong>
+                    <div className="sov-td-desc">Base Material + Platform Fee + Freight before GST</div>
+                  </td>
+                  <td style={{ textAlign: 'center', fontFamily: 'monospace', fontSize: '12px', color: '#0f2a47', fontWeight: '600' }}>
+                    Effective: {fmtMoney(valuation.effectiveUnitRate)}/{quote.Uom || 'MT'}
+                  </td>
+                  <td style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: '600' }}>
+                    {fmtMoney(valuation.effectiveUnitRate)}
+                  </td>
+                  <td style={{ textAlign: 'right', fontFamily: 'monospace', fontWeight: 'bold' }}>
+                    {fmtMoney(valuation.taxableSubtotal)}
                   </td>
                 </tr>
 
                 <tr>
                   <td>
-                    <strong>Freight & Logistics Scope</strong>
-                    <div className="sov-td-desc">
-                      {quote.FreightIncluded
-                        ? 'Freight Included in Unit Price (No extra freight charged)'
-                        : (Number(quote.FreightCharges) > 0 ? 'Separate freight charge' : 'To be billed extra at actuals')}
-                    </div>
+                    <strong>GST / Taxes ({quote.GstRate || '18%'})</strong>
+                    <div className="sov-td-desc">Applied on Taxable Subtotal ({fmtMoney(valuation.taxableSubtotal)})</div>
                   </td>
-                  <td style={{ textAlign: 'center' }}>{quote.FreightIncluded ? 'Included' : 'Extra'}</td>
+                  <td style={{ textAlign: 'center' }}>{quote.GstRate || '18%'}</td>
                   <td style={{ textAlign: 'right', color: '#64748b' }}>-</td>
                   <td style={{ textAlign: 'right', fontFamily: 'monospace' }}>
-                    {quote.FreightIncluded ? '₹0.00 (Included)' : `${currencySymbol}${Number(quote.FreightCharges || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
+                    {fmtMoney(valuation.gstAmountTotal)}
                   </td>
                 </tr>
 
                 {/* Grand Total Row */}
                 <tr className="sov-grand-total-row">
                   <td colSpan="2">
-                    <span className="sov-gt-label">GRAND ESTIMATED QUOTATION VALUE</span>
+                    <span className="sov-gt-label">Grand Estimated Valuation</span>
                     <div className="sov-gt-sub">
-                      All inclusive estimated commercial value for {quote.OfferedQuantity} {quote.Uom || 'MT'}
+                      Effective Ex-GST: {fmtMoney(valuation.effectiveUnitRate)}/{quote.Uom || 'MT'} • All-Incl.: {fmtMoney(valuation.allInUnitRate)}/{quote.Uom || 'MT'}
                     </div>
                   </td>
                   <td colSpan="2" style={{ textAlign: 'right' }}>
                     <div className="sov-gt-amount">
-                      {currencySymbol}{Number(quote.EstimatedTotalValue || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                      {fmtMoney(valuation.grandTotalValue)}
                     </div>
                   </td>
                 </tr>

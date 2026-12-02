@@ -2313,14 +2313,60 @@ function generateSupplyOfferQuotationEmailHtml(data) {
   const safeRemarks = escapeHtml(data.commercialRemarks);
   const safeViewUrl = data.viewOfferUrl;
 
-  const formattedUnitPrice = `${currencySymbol}${Number(data.offeredUnitPrice || 0).toLocaleString('en-IN')}`;
-  const formattedOtherCharges = Number(data.otherCharges) > 0 ? `${currencySymbol}${Number(data.otherCharges).toLocaleString('en-IN')}/${safeUom}` : 'Nil';
-  const effectiveUnitRate = Number(data.offeredUnitPrice || 0) + Number(data.otherCharges || 0);
-  const formattedEffectivePrice = `${currencySymbol}${effectiveUnitRate.toLocaleString('en-IN')}`;
-  const formattedBasic = `${currencySymbol}${Number(data.totalBasicAmount || 0).toLocaleString('en-IN')}`;
-  const formattedGst = data.currency === 'INR' ? `${currencySymbol}${Number(data.gstAmount || 0).toLocaleString('en-IN')} (${escapeHtml(data.gstRate)})` : 'N/A';
-  const formattedFreight = data.freightIncluded ? 'Included in Unit Price' : (Number(data.freightCharges) > 0 ? `${currencySymbol}${Number(data.freightCharges).toLocaleString('en-IN')}` : 'To be billed extra at actuals');
-  const formattedGrandTotal = `${currencySymbol}${Number(data.estimatedTotalValue || 0).toLocaleString('en-IN')}`;
+  const qty = Math.max(0, Number(data.offeredQuantity || 0));
+  const baseUnitPrice = Math.max(0, Number(data.offeredUnitPrice || 0));
+  const totalBasicAmt = Number(data.totalBasicAmount || 0) > 0 ? Number(data.totalBasicAmount) : (baseUnitPrice * qty);
+
+  // Determine entered Platform Fee rate/type + calculated total
+  const rawFeeType = typeof data.otherChargesType === 'string' ? data.otherChargesType : '';
+  const rawFeeValue = Number(data.otherChargesValue || 0);
+  let otherChargesTotal = Math.max(0, Number(data.otherCharges || 0));
+  let platformFeePerUnit = Number(data.otherChargesPerUnit || 0);
+
+  if (rawFeeValue > 0 && rawFeeType === 'per_unit') {
+    platformFeePerUnit = rawFeeValue;
+    otherChargesTotal = otherChargesTotal > 0 ? otherChargesTotal : Math.round(qty * rawFeeValue * 100) / 100;
+  } else if (rawFeeValue > 0 && rawFeeType === 'percentage') {
+    otherChargesTotal = otherChargesTotal > 0 ? otherChargesTotal : Math.round(((totalBasicAmt * rawFeeValue) / 100) * 100) / 100;
+    platformFeePerUnit = qty > 0 ? (otherChargesTotal / qty) : 0;
+  } else if (rawFeeValue > 0 && rawFeeType === 'lump_sum') {
+    otherChargesTotal = otherChargesTotal > 0 ? otherChargesTotal : rawFeeValue;
+    platformFeePerUnit = qty > 0 ? (otherChargesTotal / qty) : 0;
+  } else {
+    platformFeePerUnit = qty > 0 ? (otherChargesTotal / qty) : 0;
+  }
+
+  const freightTotal = !data.freightIncluded ? Math.max(0, Number(data.freightCharges || 0)) : 0;
+  const freightPerUnit = qty > 0 ? (freightTotal / qty) : 0;
+  const taxableSubtotal = totalBasicAmt + otherChargesTotal + freightTotal;
+  const effectiveUnitRate = baseUnitPrice + platformFeePerUnit + freightPerUnit;
+
+  const fmtIn = (val) => `${currencySymbol}${Number(val || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+  const formattedUnitPrice = fmtIn(baseUnitPrice);
+
+  let formattedPlatformFeeRate = 'Nil';
+  let platformFeeCalcNote = '';
+  if (otherChargesTotal > 0 || rawFeeValue > 0) {
+    if (rawFeeType === 'percentage' && rawFeeValue > 0) {
+      formattedPlatformFeeRate = `${rawFeeValue}% (${fmtIn(platformFeePerUnit)}/${safeUom})`;
+      platformFeeCalcNote = `Entered: ${rawFeeValue}% of ${fmtIn(totalBasicAmt)} = ${fmtIn(otherChargesTotal)}`;
+    } else if (rawFeeType === 'lump_sum' && rawFeeValue > 0) {
+      formattedPlatformFeeRate = `${fmtIn(platformFeePerUnit)}/${safeUom} (Lump Sum)`;
+      platformFeeCalcNote = `Entered Lump Sum: ${fmtIn(otherChargesTotal)} (${qty} ${safeUom} × ${fmtIn(platformFeePerUnit)}/${safeUom})`;
+    } else {
+      formattedPlatformFeeRate = `${fmtIn(platformFeePerUnit)}/${safeUom}`;
+      platformFeeCalcNote = `Entered: ${fmtIn(platformFeePerUnit)}/${safeUom} × ${qty} ${safeUom} = ${fmtIn(otherChargesTotal)}`;
+    }
+  }
+
+  const formattedOtherChargesTotal = otherChargesTotal > 0 ? fmtIn(otherChargesTotal) : `${currencySymbol}0`;
+  const formattedTaxableSubtotal = fmtIn(taxableSubtotal);
+  const formattedEffectivePrice = fmtIn(effectiveUnitRate);
+  const formattedBasic = fmtIn(totalBasicAmt);
+  const formattedGst = data.currency === 'INR' ? `${fmtIn(data.gstAmount || 0)} (${escapeHtml(data.gstRate)})` : 'N/A';
+  const formattedFreightRate = data.freightIncluded ? 'Included' : (freightTotal > 0 ? `+${fmtIn(freightPerUnit)}/${safeUom}` : 'Extra');
+  const formattedFreight = data.freightIncluded ? `${currencySymbol}0 (Included)` : (freightTotal > 0 ? fmtIn(freightTotal) : 'To be billed extra at actuals');
+  const formattedGrandTotal = fmtIn(data.estimatedTotalValue || (taxableSubtotal + Number(data.gstAmount || 0)));
 
   return `
     <!DOCTYPE html>
@@ -2425,27 +2471,35 @@ function generateSupplyOfferQuotationEmailHtml(data) {
                     </tr>
                     <tr style="border-bottom: 1px solid #e2e8f0; background: #ffffff;">
                       <td style="padding: 10px 14px; font-weight: 600;">Offered Unit Price (${safePriceBasis})</td>
-                      <td style="padding: 10px 14px; text-align: right; font-family: monospace;">${formattedUnitPrice} / ${safeUom}</td>
+                      <td style="padding: 10px 14px; text-align: right; font-family: monospace;">${formattedUnitPrice} / ${safeUom} (${qty} ${safeUom})</td>
                       <td style="padding: 10px 14px; text-align: right; font-weight: 700; font-family: monospace;">${formattedBasic}</td>
                     </tr>
                     <tr style="border-bottom: 1px solid #e2e8f0; background: #f8fafc;">
-                      <td style="padding: 10px 14px;">Platform Fee</td>
-                      <td style="padding: 10px 14px; text-align: right; font-family: monospace;">${formattedOtherCharges}</td>
-                      <td style="padding: 10px 14px; text-align: right; color: #64748b;">Included in Effective Rate</td>
+                      <td style="padding: 10px 14px;">
+                        <div>Platform Fee</div>
+                        ${platformFeeCalcNote ? `<div style="font-size: 11.5px; color: #64748b; margin-top: 2px;">${platformFeeCalcNote}</div>` : ''}
+                      </td>
+                      <td style="padding: 10px 14px; text-align: right; font-family: monospace;">${formattedPlatformFeeRate}</td>
+                      <td style="padding: 10px 14px; text-align: right; font-weight: 600; font-family: monospace;">${formattedOtherChargesTotal}</td>
+                    </tr>
+                    <tr style="border-bottom: 1px solid #e2e8f0; background: #ffffff;">
+                      <td style="padding: 10px 14px;">Freight / Transportation</td>
+                      <td style="padding: 10px 14px; text-align: right;">${formattedFreightRate}</td>
+                      <td style="padding: 10px 14px; text-align: right; font-family: monospace;">${formattedFreight}</td>
+                    </tr>
+                    <tr style="border-bottom: 1px solid #cbd5e1; background: #f1f5f9;">
+                      <td style="padding: 10px 14px; font-weight: 600;">Subtotal (Taxable Value — Excl. GST)</td>
+                      <td style="padding: 10px 14px; text-align: right; font-family: monospace; color: #0f2a47;">Effective: ${formattedEffectivePrice}/${safeUom}</td>
+                      <td style="padding: 10px 14px; text-align: right; font-weight: 700; font-family: monospace;">${formattedTaxableSubtotal}</td>
                     </tr>
                     <tr style="border-bottom: 1px solid #e2e8f0; background: #ffffff;">
                       <td style="padding: 10px 14px;">GST / Taxes (${escapeHtml(data.gstRate)})</td>
-                      <td style="padding: 10px 14px; text-align: right;">${escapeHtml(data.gstRate)}</td>
+                      <td style="padding: 10px 14px; text-align: right;">${escapeHtml(data.gstRate)} on ${formattedTaxableSubtotal}</td>
                       <td style="padding: 10px 14px; text-align: right; font-family: monospace;">${formattedGst}</td>
-                    </tr>
-                    <tr style="border-bottom: 1px solid #e2e8f0; background: #f8fafc;">
-                      <td style="padding: 10px 14px;">Freight / Transportation</td>
-                      <td style="padding: 10px 14px; text-align: right;">${data.freightIncluded ? 'Included' : 'Extra'}</td>
-                      <td style="padding: 10px 14px; text-align: right; font-family: monospace;">${formattedFreight}</td>
                     </tr>
                     <tr style="background: #fff7ed; color: #ea580c; font-weight: 800; font-size: 14.5px;">
                       <td style="padding: 12px 14px;">Grand Estimated Valuation</td>
-                      <td style="padding: 12px 14px; text-align: right; font-size: 12px; color: #64748b;">Effective: ${formattedEffectivePrice}/${safeUom}</td>
+                      <td style="padding: 12px 14px; text-align: right; font-size: 12px; color: #64748b;">Effective: ${formattedEffectivePrice}/${safeUom} (Excl. GST)</td>
                       <td style="padding: 12px 14px; text-align: right; font-family: monospace; font-size: 16px;">${formattedGrandTotal}</td>
                     </tr>
                   </table>
@@ -2664,12 +2718,46 @@ app.post('/api/supply-offer/submit', publicFormLimiter, async (req, res) => {
         request.input('Currency', sql.NVarChar(20), safeCurrency);
         request.input('PriceBasis', sql.NVarChar(100), safePriceBasis);
         request.input('GstRate', sql.NVarChar(50), safeGstRate);
-        request.input('GstAmount', sql.Decimal(18, 2), safeCurrency === 'INR' ? (Number(gstAmount) || 0) : 0);
+        // Authoritative server-side breakdown calculation so DB + email always reconcile
+        const feeType = ['per_unit', 'percentage', 'lump_sum'].includes(body.otherChargesType)
+          ? body.otherChargesType
+          : '';
+        const feeEnteredVal = Number(body.otherChargesValue) || 0;
+        const verifiedBasicAmount = Math.round(numericUnitPrice * numericOfferedQty * 100) / 100;
+        const verifiedFreightTotal = freightIncluded ? 0 : Math.max(0, Number(freightCharges) || 0);
+
+        let verifiedOtherChargesTotal = Math.max(0, Number(otherCharges) || 0);
+        let verifiedOtherChargesPerUnit = numericOfferedQty > 0 ? (verifiedOtherChargesTotal / numericOfferedQty) : 0;
+        if (feeEnteredVal > 0 && feeType === 'per_unit') {
+          verifiedOtherChargesPerUnit = feeEnteredVal;
+          verifiedOtherChargesTotal = Math.round(numericOfferedQty * feeEnteredVal * 100) / 100;
+        } else if (feeEnteredVal > 0 && feeType === 'percentage') {
+          verifiedOtherChargesTotal = Math.round(((verifiedBasicAmount * feeEnteredVal) / 100) * 100) / 100;
+          verifiedOtherChargesPerUnit = (numericUnitPrice * feeEnteredVal) / 100;
+        } else if (feeEnteredVal > 0 && feeType === 'lump_sum') {
+          verifiedOtherChargesTotal = Math.round(feeEnteredVal * 100) / 100;
+          verifiedOtherChargesPerUnit = numericOfferedQty > 0 ? (verifiedOtherChargesTotal / numericOfferedQty) : 0;
+        }
+
+        const verifiedSubtotal = verifiedBasicAmount + verifiedFreightTotal + verifiedOtherChargesTotal;
+        let verifiedGstPct = 0;
+        if (safeCurrency === 'INR') {
+          if (safeGstRate.includes('18')) verifiedGstPct = 0.18;
+          else if (safeGstRate.includes('12')) verifiedGstPct = 0.12;
+          else if (safeGstRate.includes('5')) verifiedGstPct = 0.05;
+          else if (safeGstRate.includes('28')) verifiedGstPct = 0.28;
+        }
+        const verifiedGstAmount = safeCurrency === 'INR'
+          ? Math.round((verifiedSubtotal * verifiedGstPct) * 100) / 100
+          : 0;
+        const verifiedGrandTotal = Math.round((verifiedSubtotal + verifiedGstAmount) * 100) / 100;
+
+        request.input('GstAmount', sql.Decimal(18, 2), verifiedGstAmount);
         request.input('FreightIncluded', sql.Bit, freightIncluded ? 1 : 0);
-        request.input('FreightCharges', sql.Decimal(18, 2), Number(freightCharges) || 0);
-        request.input('OtherCharges', sql.Decimal(18, 2), Number(otherCharges) || 0);
-        request.input('TotalBasicAmount', sql.Decimal(18, 2), Number(totalBasicAmount) || 0);
-        request.input('EstimatedTotalValue', sql.Decimal(18, 2), Number(estimatedTotalValue) || 0);
+        request.input('FreightCharges', sql.Decimal(18, 2), verifiedFreightTotal);
+        request.input('OtherCharges', sql.Decimal(18, 2), verifiedOtherChargesTotal);
+        request.input('TotalBasicAmount', sql.Decimal(18, 2), verifiedBasicAmount);
+        request.input('EstimatedTotalValue', sql.Decimal(18, 2), verifiedGrandTotal);
         request.input('DeliveryLeadTimeDays', sql.Int, deliveryLeadTimeDays ? Number(deliveryLeadTimeDays) : null);
         request.input('ExpectedDispatchDate', sql.Date, expectedDispatchDate ? new Date(expectedDispatchDate) : null);
         request.input('ExpectedDeliveryDate', sql.Date, expectedDeliveryDate ? new Date(expectedDeliveryDate) : null);
@@ -2861,12 +2949,15 @@ app.post('/api/supply-offer/submit', publicFormLimiter, async (req, res) => {
               currency: safeCurrency,
               priceBasis: safePriceBasis,
               gstRate: safeGstRate,
-              gstAmount: safeCurrency === 'INR' ? (Number(gstAmount) || 0) : 0,
+              gstAmount: verifiedGstAmount,
               freightIncluded: Boolean(freightIncluded),
-              freightCharges: Number(freightCharges) || 0,
-              otherCharges: Number(otherCharges) || 0,
-              totalBasicAmount: Number(totalBasicAmount) || 0,
-              estimatedTotalValue: Number(estimatedTotalValue) || 0,
+              freightCharges: verifiedFreightTotal,
+              otherCharges: verifiedOtherChargesTotal,
+              otherChargesType: feeType,
+              otherChargesValue: feeEnteredVal,
+              otherChargesPerUnit: verifiedOtherChargesPerUnit,
+              totalBasicAmount: verifiedBasicAmount,
+              estimatedTotalValue: verifiedGrandTotal,
               deliveryLeadTimeDays: deliveryLeadTimeDays || '7-14',
               expectedDispatchDate: expectedDispatchDate || 'As per schedule',
               expectedDeliveryDate: expectedDeliveryDate || 'As per schedule',

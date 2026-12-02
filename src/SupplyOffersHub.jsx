@@ -41,6 +41,7 @@ import {
 import './AdminAddProduct.css';
 import './SupplyOffersHub.css';
 import { confirmDelete, showDeleteAlert } from './utils/confirmDelete';
+import { computeOfferValuationBreakdown } from './utils/offerValuation';
 
 export default function SupplyOffersHub({ defaultTab = 'sent' }) {
   const navigate = useNavigate();
@@ -206,10 +207,11 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
 
     // 1. Calculate raw and normalized metrics for each quotation
     const scoredQuotes = quotes.map(quote => {
-      const basePrice = Number(quote.OfferedUnitPrice || 0);
-      const freightExtra = !quote.FreightIncluded ? Number(quote.FreightCharges || 0) : 0;
-      const otherCharges = Number(quote.OtherCharges || 0);
-      const netLandedRate = basePrice + freightExtra + otherCharges;
+      const valuation = computeOfferValuationBreakdown(quote);
+      const basePrice = valuation.baseUnitPrice;
+      const freightExtra = valuation.freightExtraPerUnit;
+      const otherCharges = valuation.platformFeePerUnit;
+      const netLandedRate = valuation.effectiveUnitRate;
 
       const offeredQty = Number(quote.OfferedQuantity || 0);
       const turnaroundDays = Number(quote.DeliveryLeadTimeDays || 14);
@@ -262,6 +264,8 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
       return {
         quote,
         basePrice,
+        freightExtra,
+        otherCharges,
         netLandedRate,
         offeredQty,
         turnaroundDays,
@@ -2502,8 +2506,9 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
 
                             // Landed Unit Price Calculation
                             const basePrice = item.basePrice;
-                            const freightExtra = !quote.FreightIncluded ? (Number(quote.FreightCharges || 0)) : 0;
-                            const otherCharges = Number(quote.OtherCharges || 0);
+                            const freightExtra = item.freightExtra;
+                            const otherChargesPerUnit = item.otherCharges;
+                            const otherChargesTotal = Number(quote.OtherCharges || 0);
                             const netLandedRate = item.netLandedRate;
                             const isBestOverall = quote.OfferReference === comparisonAnalysis.bestQuoteRef;
                             const isLowestPrice = quote.OfferReference === comparisonAnalysis.lowestPriceRef;
@@ -2604,8 +2609,8 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                       </div>
                                       <div className="soh-eval-formula">
                                         Basic: ₹{Number(basePrice).toLocaleString('en-IN')}
-                                        {quote.FreightIncluded ? ' · Freight Included' : freightExtra > 0 ? ` · +₹${freightExtra} Frt` : ''}
-                                        {otherCharges > 0 && ` · +₹${otherCharges} Platform Fee`}
+                                        {quote.FreightIncluded ? ' · Freight Included' : freightExtra > 0 ? ` · +₹${Number(freightExtra).toLocaleString('en-IN', { maximumFractionDigits: 2 })}/${quote.Uom || 'MT'} Frt` : ''}
+                                        {otherChargesTotal > 0 && ` · +₹${Number(otherChargesPerUnit).toLocaleString('en-IN', { maximumFractionDigits: 2 })}/${quote.Uom || 'MT'} Platform Fee (₹${otherChargesTotal.toLocaleString('en-IN')})`}
                                         {quote.GstRate && ` · +${quote.GstRate} GST`}
                                       </div>
                                     </div>
