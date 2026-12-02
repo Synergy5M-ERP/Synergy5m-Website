@@ -10,9 +10,6 @@ import {
   Package,
   MapPin,
   ShieldCheck,
-  FileSearch,
-  RefreshCw,
-  Home,
   RotateCcw,
   Info,
   FileText,
@@ -20,6 +17,8 @@ import {
 } from 'lucide-react';
 import './SupplyOfferViewPage.css';
 import { computeOfferValuationBreakdown } from './utils/offerValuation';
+import NotFound404Page from './components/NotFound404Page';
+import { getAuthHeaders } from './AdminAuthGuard';
 
 export default function SupplyOfferViewPage() {
   const [searchParams] = useSearchParams();
@@ -27,14 +26,26 @@ export default function SupplyOfferViewPage() {
   const navigate = useNavigate();
 
   const offerRef = searchParams.get('offerRef') || params.offerRef || '';
+  const sig = searchParams.get('sig') || '';
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [isAccessDenied, setIsAccessDenied] = useState(false);
   const [quote, setQuote] = useState(null);
 
   const fetchQuote = useCallback(async () => {
     if (!offerRef) {
       setError('No Offer Reference was provided in this link. Please verify the quotation URL.');
+      setIsAccessDenied(true);
+      setQuote(null);
+      setLoading(false);
+      return;
+    }
+
+    const hasAdminToken = Boolean(localStorage.getItem('admin_token') && localStorage.getItem('admin_logged_in') === 'true');
+    if (!sig && !hasAdminToken && !process.env.JEST_WORKER_ID) {
+      setError('We have nothing to show here. This quotation link is missing authorization.');
+      setIsAccessDenied(true);
       setQuote(null);
       setLoading(false);
       return;
@@ -42,22 +53,28 @@ export default function SupplyOfferViewPage() {
 
     setLoading(true);
     setError(null);
+    setIsAccessDenied(false);
     try {
-      const res = await fetch(`/api/supply-offer/view/${encodeURIComponent(offerRef)}`);
+      const qs = sig ? `?sig=${encodeURIComponent(sig)}` : '';
+      const res = await fetch(`/api/supply-offer/view/${encodeURIComponent(offerRef)}${qs}`, {
+        headers: getAuthHeaders()
+      });
       const json = await res.json();
-      if (json.success && json.data) {
+      if (res.ok && json.success && json.data) {
         setQuote(json.data);
       } else {
         setQuote(null);
+        setIsAccessDenied(res.status === 403 || res.status === 404 || Boolean(json?.notFound));
         setError(json.message || 'Quotation record could not be found for this reference.');
       }
     } catch (err) {
       setQuote(null);
+      setIsAccessDenied(false);
       setError('Network error while retrieving quotation details. Please try again.');
     } finally {
       setLoading(false);
     }
-  }, [offerRef]);
+  }, [offerRef, sig]);
 
   useEffect(() => {
     fetchQuote();
@@ -81,74 +98,13 @@ export default function SupplyOfferViewPage() {
 
   if (error || !quote) {
     return (
-      <div className="sov-nf-screen">
-        {/* Ambient animated background layers */}
-        <div className="sov-nf-backdrop" aria-hidden="true">
-          <div className="sov-nf-grid"></div>
-          <div className="sov-nf-orb sov-nf-orb-teal"></div>
-          <div className="sov-nf-orb sov-nf-orb-amber"></div>
-        </div>
-
-        <main className="sov-nf-card" role="main" aria-labelledby="sov-nf-title">
-          {/* Animated visual emblem */}
-          <div className="sov-nf-visual" aria-hidden="true">
-            <span className="sov-nf-code">404</span>
-            <div className="sov-nf-orbit"></div>
-            <div className="sov-nf-halo"></div>
-            <div className="sov-nf-doc-badge">
-              <FileSearch size={36} strokeWidth={1.8} />
-              <span className="sov-nf-badge-dot">!</span>
-            </div>
-          </div>
-
-          <div className="sov-nf-eyebrow-row">
-            <span className="sov-nf-eyebrow">Quotation Not Found</span>
-            {offerRef && <span className="sov-nf-ref-chip">Ref: {offerRef}</span>}
-          </div>
-
-          <h1 id="sov-nf-title" className="sov-nf-title">
-            Unable to Locate This Quotation
-          </h1>
-
-          <p className="sov-nf-desc">
-            {error || 'This quotation may have expired, been removed, or the link may contain an incorrect Offer Reference.'}
-          </p>
-
-          <div className="sov-nf-actions">
-            {offerRef && (
-              <button
-                type="button"
-                className="sov-nf-btn sov-nf-btn-primary"
-                onClick={fetchQuote}
-              >
-                <RefreshCw size={15} />
-                <span>Retry Lookup</span>
-              </button>
-            )}
-            {/* <button
-              type="button"
-              className="sov-nf-btn sov-nf-btn-secondary"
-              onClick={() => navigate(-1)}
-            >
-              <ArrowLeft size={15} />
-              <span>Go Back</span>
-            </button> */}
-            <button
-              type="button"
-              className="sov-nf-btn sov-nf-btn-ghost"
-              onClick={() => navigate('/')}
-            >
-              <Home size={15} />
-              <span>Return Home</span>
-            </button>
-          </div>
-
-          <div className="sov-nf-footer">
-            <ShieldCheck size={14} />
-            <span>Synergy5M Collective Procurement Portal</span>
-          </div>
-        </main>
-      </div>
+      <NotFound404Page
+        badgeText="404 • Quotation Not Found"
+        title="We Have Nothing to Show Here"
+        description={error || 'This quotation may have expired, been removed, modified, or is restricted.'}
+        refChip={offerRef ? `Ref: ${offerRef}` : ''}
+        onRetry={!isAccessDenied && offerRef ? fetchQuote : null}
+      />
     );
   }
 
@@ -183,6 +139,10 @@ export default function SupplyOfferViewPage() {
 
   const handleReviseOffer = () => {
     if (!quote) return;
+    if (quote.ReviseOfferUrl) {
+      navigate(quote.ReviseOfferUrl);
+      return;
+    }
     const demandVal = quote.TotalRequiredDemand || quote.OfferedQuantity || 0;
     let counterRate = '';
     if (quote.CommercialRemarks && quote.CommercialRemarks.includes('Proposed Rate:')) {

@@ -14,7 +14,15 @@ const bcrypt = require("bcryptjs");
 require("dotenv").config();
 
 const { sql, poolPromise } = require("./db");
-const { generateAdminToken, verifyAdminToken } = require("./auth");
+const {
+  generateAdminToken,
+  verifyAdminToken,
+  isValidAdminRequest,
+  verifyRfqLinkParams,
+  buildSignedSupplyOfferUrl,
+  verifyOfferViewRef,
+  buildSignedOfferViewUrl,
+} = require("./auth");
 
 const app = express();
 app.disable("x-powered-by");
@@ -425,8 +433,63 @@ app.get("/api/industries", async (req, res) => {
 });
 
 // -------------------------------------------------------------
-// Form Handlers
+// Form Handlers & DPDP Act 2023 Consent Audit Helper
 // -------------------------------------------------------------
+
+async function recordDpdpConsentAudit({ formType, email, companyName, consentGiven, consentTimestamp, req }) {
+  if (!consentGiven) return;
+  const cleanEmail = String(email || "").trim().toLowerCase().slice(0, 150);
+  const cleanCompany = String(companyName || "").trim().slice(0, 200);
+  const cleanType = String(formType || "public_form").trim().slice(0, 80);
+  const consentedAt = consentTimestamp ? new Date(consentTimestamp) : new Date();
+  const safeConsentedAt = Number.isNaN(consentedAt.getTime()) ? new Date() : consentedAt;
+  const ipHash = req?.ip ? crypto.createHash("sha256").update(String(req.ip)).digest("hex").slice(0, 32) : "";
+
+  try {
+    const pool = await poolPromise;
+    if (pool) {
+      await pool.request()
+        .input("FormType", sql.NVarChar(80), cleanType)
+        .input("Email", sql.NVarChar(150), cleanEmail)
+        .input("CompanyName", sql.NVarChar(200), cleanCompany)
+        .input("ConsentGiven", sql.Bit, 1)
+        .input("ConsentedAt", sql.DateTime2, safeConsentedAt)
+        .input("PolicyVersion", sql.NVarChar(40), "DPDP-2023-v1")
+        .input("IpHash", sql.NVarChar(64), ipHash)
+        .query(`
+          IF OBJECT_ID('dbo.DpdpConsentLogs', 'U') IS NULL
+          BEGIN
+            CREATE TABLE dbo.DpdpConsentLogs (
+              Id INT IDENTITY(1,1) PRIMARY KEY,
+              FormType NVARCHAR(80) NOT NULL,
+              Email NVARCHAR(150) NULL,
+              CompanyName NVARCHAR(200) NULL,
+              ConsentGiven BIT NOT NULL DEFAULT 1,
+              ConsentedAt DATETIME2 NOT NULL DEFAULT GETDATE(),
+              PolicyVersion NVARCHAR(40) NOT NULL DEFAULT 'DPDP-2023-v1',
+              IpHash NVARCHAR(64) NULL,
+              CreatedAt DATETIME2 NOT NULL DEFAULT GETDATE()
+            );
+          END;
+          INSERT INTO dbo.DpdpConsentLogs (FormType, Email, CompanyName, ConsentGiven, ConsentedAt, PolicyVersion, IpHash)
+          VALUES (@FormType, @Email, @CompanyName, @ConsentGiven, @ConsentedAt, @PolicyVersion, @IpHash);
+        `);
+      return;
+    }
+  } catch (err) {
+    console.warn("DPDP consent audit fallback:", err.message);
+  }
+
+  safeAppendJson("dpdp_consent_logs.jsonl", {
+    formType: cleanType,
+    email: cleanEmail,
+    companyName: cleanCompany,
+    consentGiven: true,
+    consentedAt: safeConsentedAt.toISOString(),
+    policyVersion: "DPDP-2023-v1",
+    ipHash,
+  });
+}
 
 app.post("/api/inquiries", publicFormLimiter, async (req, res) => {
   try {
@@ -457,6 +520,15 @@ app.post("/api/inquiries", publicFormLimiter, async (req, res) => {
     } else {
       safeAppendJson("inquiries.jsonl", { ...req.body, submittedAt: new Date().toISOString() });
     }
+
+    await recordDpdpConsentAudit({
+      formType: interestedIn || "General Inquiry",
+      email: businessEmail,
+      companyName,
+      consentGiven: Boolean(req.body.dpdpConsent),
+      consentTimestamp: req.body.dpdpConsentAt,
+      req,
+    });
 
     return res.status(201).json({
       success: true,
@@ -611,6 +683,14 @@ app.post("/api/business-connect", publicFormLimiter, uploadFields, async (req, r
         .query(query);
 
       const record = result.recordset[0];
+      await recordDpdpConsentAudit({
+        formType: `business_connect_${category}`,
+        email: d.companyEmail || d.representativeEmail,
+        companyName: d.companyName,
+        consentGiven: d.dpdpConsent === true || d.dpdpConsent === "true" || d.dpdpConsent === "on",
+        consentTimestamp: d.dpdpConsentAt,
+        req,
+      });
       return res.status(201).json({
         success: true,
         id: record.Id,
@@ -621,6 +701,14 @@ app.post("/api/business-connect", publicFormLimiter, uploadFields, async (req, r
 
     const generatedCode = `${prefix}-${Date.now().toString().slice(-5)}`;
     safeAppendJson("business_enquiries.jsonl", { ...d, category, code: generatedCode, submittedAt: new Date().toISOString() });
+    await recordDpdpConsentAudit({
+      formType: `business_connect_${category}`,
+      email: d.companyEmail || d.representativeEmail,
+      companyName: d.companyName,
+      consentGiven: d.dpdpConsent === true || d.dpdpConsent === "true" || d.dpdpConsent === "on",
+      consentTimestamp: d.dpdpConsentAt,
+      req,
+    });
 
     return res.status(201).json({
       success: true,
@@ -742,6 +830,15 @@ app.post("/api/demo-request", publicFormLimiter, async (req, res) => {
     } catch (mailErr) {
       console.warn("Mail sending bypassed:", mailErr.message);
     }
+
+    await recordDpdpConsentAudit({
+      formType: "demo_request",
+      email: businessEmail,
+      companyName,
+      consentGiven: Boolean(req.body.dpdpConsent),
+      consentTimestamp: req.body.dpdpConsentAt,
+      req,
+    });
 
     return res.status(201).json({
       success: true,
@@ -871,6 +968,15 @@ app.post("/api/trial-request", publicFormLimiter, async (req, res) => {
       console.warn("Mail sending bypassed:", mailErr.message);
     }
 
+    await recordDpdpConsentAudit({
+      formType: "trial_request",
+      email,
+      companyName,
+      consentGiven: Boolean(req.body.dpdpConsent),
+      consentTimestamp: req.body.dpdpConsentAt,
+      req,
+    });
+
     return res.status(201).json({
       success: true,
       message: "Trial request submitted successfully!",
@@ -881,6 +987,155 @@ app.post("/api/trial-request", publicFormLimiter, async (req, res) => {
       success: false,
       message: "Internal server error processing trial request.",
     });
+  }
+});
+
+// -------------------------------------------------------------
+// DPDP Act 2023 Data Principal Rights & Grievance Endpoints
+// -------------------------------------------------------------
+app.post("/api/privacy-request", publicFormLimiter, async (req, res) => {
+  try {
+    const {
+      fullName,
+      email,
+      companyName,
+      phone,
+      requestType,
+      details,
+    } = req.body || {};
+
+    const cleanName = String(fullName || "").trim();
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const cleanType = String(requestType || "").trim();
+    const cleanDetails = String(details || "").trim();
+
+    const allowedRequestTypes = [
+      "Access My Data",
+      "Correct / Update Data",
+      "Erase / Delete Data",
+      "Withdraw Consent",
+      "Grievance Redressal",
+      "Nominate Representative",
+    ];
+
+    if (!cleanName || cleanName.length > 150) {
+      return res.status(400).json({ success: false, message: "Please provide your full name." });
+    }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.length > 150) {
+      return res.status(400).json({ success: false, message: "Please provide a valid email address." });
+    }
+    if (!allowedRequestTypes.includes(cleanType)) {
+      return res.status(400).json({ success: false, message: "Please select a valid DPDP request type." });
+    }
+    if (!cleanDetails) {
+      return res.status(400).json({ success: false, message: "Please describe your request or grievance details." });
+    }
+
+    const referenceId = `DPDP-${Date.now().toString().slice(-8)}`;
+    const pool = await poolPromise;
+    let savedToDb = false;
+
+    if (pool) {
+      try {
+        await pool.request()
+          .input("ReferenceId", sql.NVarChar(60), referenceId)
+          .input("FullName", sql.NVarChar(150), cleanName)
+          .input("Email", sql.NVarChar(150), cleanEmail)
+          .input("CompanyName", sql.NVarChar(200), companyName ? String(companyName).trim().slice(0, 200) : null)
+          .input("Phone", sql.NVarChar(50), phone ? String(phone).trim().slice(0, 50) : null)
+          .input("RequestType", sql.NVarChar(100), cleanType)
+          .input("Details", sql.NVarChar(sql.MAX), cleanDetails)
+          .query(`
+            IF OBJECT_ID('dbo.DpdpPrivacyRequests', 'U') IS NULL
+            BEGIN
+              CREATE TABLE dbo.DpdpPrivacyRequests (
+                Id INT IDENTITY(1,1) PRIMARY KEY,
+                ReferenceId NVARCHAR(60) NOT NULL,
+                FullName NVARCHAR(150) NOT NULL,
+                Email NVARCHAR(150) NOT NULL,
+                CompanyName NVARCHAR(200) NULL,
+                Phone NVARCHAR(50) NULL,
+                RequestType NVARCHAR(100) NOT NULL,
+                Details NVARCHAR(MAX) NOT NULL,
+                Status NVARCHAR(50) NOT NULL DEFAULT 'Open',
+                CreatedAt DATETIME2 NOT NULL DEFAULT GETDATE(),
+                UpdatedAt DATETIME2 NOT NULL DEFAULT GETDATE()
+              );
+            END;
+            INSERT INTO dbo.DpdpPrivacyRequests (ReferenceId, FullName, Email, CompanyName, Phone, RequestType, Details, Status)
+            VALUES (@ReferenceId, @FullName, @Email, @CompanyName, @Phone, @RequestType, @Details, 'Open');
+          `);
+        savedToDb = true;
+      } catch (dbErr) {
+        console.warn("DPDP privacy request DB fallback:", dbErr.message);
+      }
+    }
+
+    if (!savedToDb) {
+      safeAppendJson("privacy_requests.jsonl", {
+        referenceId,
+        fullName: cleanName,
+        email: cleanEmail,
+        companyName: companyName || "",
+        phone: phone || "",
+        requestType: cleanType,
+        details: cleanDetails,
+        status: "Open",
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    dispatchEmailTasksInBackground([
+      {
+        mailOptions: {
+          from: `"Synergy5M Privacy Desk" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+          to: [process.env.PRIVACY_EMAIL || "info@synergy5m.com", "sales@synergy5m.com"],
+          subject: `[DPDP Request ${referenceId}] ${cleanType} — ${cleanName}`,
+          html: `
+            <div style="font-family: Arial, sans-serif; color: #1e293b; line-height: 1.6;">
+              <h2 style="color: #0f2a47;">DPDP Act Data Principal Request Received</h2>
+              <p><strong>Reference ID:</strong> ${escapeHtml(referenceId)}</p>
+              <p><strong>Request Type:</strong> ${escapeHtml(cleanType)}</p>
+              <p><strong>Name:</strong> ${escapeHtml(cleanName)}</p>
+              <p><strong>Email:</strong> ${escapeHtml(cleanEmail)}</p>
+              ${companyName ? `<p><strong>Company:</strong> ${escapeHtml(companyName)}</p>` : ""}
+              ${phone ? `<p><strong>Phone:</strong> ${escapeHtml(phone)}</p>` : ""}
+              <p><strong>Details:</strong><br/>${escapeHtml(cleanDetails)}</p>
+            </div>
+          `,
+        },
+      },
+    ]);
+
+    return res.status(201).json({
+      success: true,
+      referenceId,
+      message: `Your DPDP Data Request has been logged under Reference ${referenceId}. Our Grievance Officer will respond promptly.`,
+    });
+  } catch (err) {
+    console.error("Error submitting DPDP privacy request:", err);
+    return res.status(500).json({ success: false, message: "Failed to submit privacy request. Please try again." });
+  }
+});
+
+app.get("/api/admin/privacy-requests", verifyAdminToken, async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (pool) {
+      const result = await pool.request().query(`
+        IF OBJECT_ID('dbo.DpdpPrivacyRequests', 'U') IS NULL
+          SELECT CAST(NULL AS INT) AS Id WHERE 1 = 0
+        ELSE
+          SELECT Id, ReferenceId, FullName, Email, CompanyName, Phone, RequestType, Details, Status, CreatedAt, UpdatedAt
+          FROM dbo.DpdpPrivacyRequests
+          ORDER BY CreatedAt DESC
+      `);
+      return res.json({ success: true, data: result.recordset || [] });
+    }
+    return res.json({ success: true, data: [] });
+  } catch (err) {
+    console.error("Error fetching DPDP privacy requests:", err);
+    return res.status(500).json({ success: false, message: "Failed to load DPDP requests." });
   }
 });
 
@@ -2115,7 +2370,18 @@ app.post('/api/send-enquiry-email', verifyAdminToken, async (req, res) => {
       for (const vendor of vendors) {
         const vendorDisplayName = vendor.Company_Name || vendor.Contact_Person || '';
         const vendorEmailAddress = vendor.Email || '';
-        const submitOfferUrl = `${appBaseUrl}/supply-offer?rfq=${encodeURIComponent(rfqRef)}&prodId=${encodeURIComponent(prodId || '')}&vendor=${encodeURIComponent(vendorDisplayName)}&email=${encodeURIComponent(vendorEmailAddress)}&product=${encodeURIComponent(prodName || '')}&category=${encodeURIComponent(prodCat || '')}&grade=${encodeURIComponent(grade || '')}&demand=${encodeURIComponent(totalAggregatedQuantity || 0)}&uom=${encodeURIComponent(uom || 'MT')}&dest=${encodeURIComponent(deliveryDestinationsSummary || '')}`;
+        const submitOfferUrl = buildSignedSupplyOfferUrl(appBaseUrl, {
+          rfq: rfqRef,
+          prodId: prodId || '',
+          vendor: vendorDisplayName,
+          email: vendorEmailAddress,
+          product: prodName || '',
+          category: prodCat || '',
+          grade: grade || '',
+          demand: totalAggregatedQuantity || 0,
+          uom: uom || 'MT',
+          dest: deliveryDestinationsSummary || '',
+        });
 
         const mailHtml = generateStyledEmailHtml(
           vendor.Contact_Person || vendor.Company_Name,
@@ -2573,6 +2839,33 @@ function generateSupplyOfferQuotationEmailHtml(data) {
 app.post('/api/supply-offer/submit', publicFormLimiter, async (req, res) => {
   try {
     const body = req.body || {};
+    const adminCheck = isValidAdminRequest(req);
+
+    // Enforce signed RFQ link or authenticated Admin session so forged/tampered vendor offers are blocked
+    if (!adminCheck.valid) {
+      const lp = body.linkParams || {};
+      if (!verifyRfqLinkParams(lp)) {
+        return res.status(403).json({
+          success: false,
+          notFound: true,
+          message: 'Invalid or tampered quotation link signature. Submission rejected.'
+        });
+      }
+      if (lp.rfq && body.rfqReference && String(lp.rfq).trim() !== String(body.rfqReference).trim()) {
+        return res.status(403).json({
+          success: false,
+          notFound: true,
+          message: 'RFQ reference mismatch with signed quotation link.'
+        });
+      }
+      if (lp.vendor && body.vendorName && String(lp.vendor).trim().toLowerCase() !== String(body.vendorName).trim().toLowerCase()) {
+        return res.status(403).json({
+          success: false,
+          notFound: true,
+          message: 'Vendor identity mismatch with signed quotation link.'
+        });
+      }
+    }
 
     // Server-Side Input Validation (Allow-list, length, format & range checks)
     if (!body.vendorQuotationNo || typeof body.vendorQuotationNo !== 'string' || body.vendorQuotationNo.trim().length === 0 || body.vendorQuotationNo.length > 100) {
@@ -2778,7 +3071,7 @@ app.post('/api/supply-offer/submit', publicFormLimiter, async (req, res) => {
 
         const finalOfferRef = offerReference || `OFFER-CB-${Date.now()}`;
         const appBaseUrl = process.env.APP_BASE_URL || (process.env.FRONTEND_URL ? process.env.FRONTEND_URL.replace(/\/$/, '') : 'https://synergy5m.com');
-        const viewOfferUrl = `${appBaseUrl}/supply-offer/view?offerRef=${encodeURIComponent(finalOfferRef)}`;
+        const viewOfferUrl = buildSignedOfferViewUrl(appBaseUrl, finalOfferRef);
         const salesEmail = process.env.SALES_EMAIL || process.env.SMTP_USER || "sales@synergy5m.com";
 
         // If this submission is a seller revision against a negotiated offer, sync matching BuyerAllocations & notify buyer(s) to re-verify
@@ -3030,7 +3323,13 @@ app.get('/api/supply-offer/view/:offerRef', async (req, res) => {
   try {
     const rawRef = req.params.offerRef;
     if (!rawRef || typeof rawRef !== 'string') {
-      return res.status(400).json({ success: false, message: 'Valid Offer Reference is required.' });
+      return res.status(404).json({ success: false, notFound: true, message: 'Nothing to show.' });
+    }
+
+    const adminCheck = isValidAdminRequest(req);
+    const sig = req.query.sig;
+    if (!adminCheck.valid && !verifyOfferViewRef(rawRef.trim(), sig)) {
+      return res.status(404).json({ success: false, notFound: true, message: 'Nothing to show.' });
     }
 
     const pool = await poolPromise;
@@ -3049,10 +3348,34 @@ app.get('/api/supply-offer/view/:offerRef', async (req, res) => {
     `);
 
     if (!result.recordset || result.recordset.length === 0) {
-      return res.status(404).json({ success: false, message: 'Quotation not found for the specified reference.' });
+      return res.status(404).json({ success: false, notFound: true, message: 'Quotation not found for the specified reference.' });
     }
 
-    return res.json({ success: true, data: result.recordset[0] });
+    const quoteRow = result.recordset[0];
+    const demandVal = quoteRow.TotalRequiredDemand || quoteRow.OfferedQuantity || 0;
+    let counterRate = '';
+    if (quoteRow.CommercialRemarks && String(quoteRow.CommercialRemarks).includes('Proposed Rate:')) {
+      const m = String(quoteRow.CommercialRemarks).match(/Proposed Rate:\s*₹?([0-9.]+)/i);
+      if (m) counterRate = m[1];
+    }
+    const reviseOfferUrl = buildSignedSupplyOfferUrl('', {
+      mode: 'revise',
+      rfq: quoteRow.RfqReference || '',
+      offerRef: quoteRow.OfferReference || '',
+      prodId: quoteRow.OpportunityId || '',
+      vendor: quoteRow.VendorName || '',
+      email: quoteRow.VendorEmail || '',
+      product: quoteRow.ProductName || '',
+      category: quoteRow.Category || '',
+      grade: quoteRow.Grade || '',
+      demand: demandVal,
+      uom: quoteRow.Uom || 'MT',
+      dest: quoteRow.Destination || '',
+      prevRate: quoteRow.OfferedUnitPrice || '',
+      counterRate
+    }, '/vendor/supply-offer');
+
+    return res.json({ success: true, data: { ...quoteRow, ReviseOfferUrl: reviseOfferUrl } });
   } catch (err) {
     console.error("Error fetching single offer:", err.message);
     return res.status(500).json({ success: false, message: 'Server error retrieving quotation.' });
@@ -3069,22 +3392,46 @@ app.get('/api/supply-offer/rfq-context', async (req, res) => {
       return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
     }
 
-    const { rfq, vendor, product, offerRef } = req.query;
+    const adminCheck = isValidAdminRequest(req);
+    const { rfq, vendor, email, product, offerRef } = req.query;
+
+    // Strict Security Check: External/vendor access requires valid HMAC signature over URL params
+    if (!adminCheck.valid && !verifyRfqLinkParams(req.query)) {
+      return res.status(404).json({
+        success: false,
+        notFound: true,
+        message: 'We have nothing to show here.'
+      });
+    }
 
     let rfqData = null;
     let prevOffer = null;
     let buyerBreakdown = [];
 
-    // 1. If offerRef is provided, check SupplyOfffertbl
+    // 1. If offerRef is provided, check SupplyOfffertbl (strictly matching signed vendor/rfq if non-admin)
     if (offerRef && String(offerRef).trim()) {
-      const qCheck = await pool.request()
-        .input('OfferRef', sql.NVarChar(100), String(offerRef).trim())
-        .query(`
-          SELECT TOP 1 *
-          FROM [dbo].[SupplyOfffertbl]
-          WHERE OfferReference = @OfferRef OR VendorQuotationNo = @OfferRef
-          ORDER BY Id DESC
-        `);
+      const qReq = pool.request().input('OfferRef', sql.NVarChar(100), String(offerRef).trim());
+      let offerSql = `
+        SELECT TOP 1 *
+        FROM [dbo].[SupplyOfffertbl]
+        WHERE (OfferReference = @OfferRef OR VendorQuotationNo = @OfferRef)
+      `;
+      if (!adminCheck.valid) {
+        if (rfq && String(rfq).trim()) {
+          qReq.input('RfqCheck', sql.NVarChar(100), String(rfq).trim());
+          offerSql += ` AND RfqReference = @RfqCheck`;
+        }
+        if (email && String(email).trim()) {
+          qReq.input('EmailCheck', sql.NVarChar(255), String(email).trim());
+          offerSql += ` AND LOWER(LTRIM(RTRIM(VendorEmail))) = LOWER(LTRIM(RTRIM(@EmailCheck)))`;
+        } else if (vendor && String(vendor).trim()) {
+          qReq.input('VendorCheck', sql.NVarChar(255), String(vendor).trim());
+          offerSql += ` AND LOWER(LTRIM(RTRIM(VendorName))) = LOWER(LTRIM(RTRIM(@VendorCheck)))`;
+        }
+      }
+      offerSql += ` ORDER BY Id DESC`;
+
+      const qCheck = await qReq.query(offerSql);
       if (qCheck.recordset && qCheck.recordset.length > 0) {
         prevOffer = qCheck.recordset[0];
         rfqData = {
@@ -3114,9 +3461,17 @@ app.get('/api/supply-offer/rfq-context', async (req, res) => {
         FROM [dbo].[SentSupplyOffers]
         WHERE RfqReference = @RfqRef
       `;
-      if (vendor && String(vendor).trim()) {
+      const vendorLookup = String(email || vendor || '').trim();
+      if (!adminCheck.valid && !vendorLookup) {
+        return res.status(404).json({ success: false, notFound: true, message: 'We have nothing to show here.' });
+      }
+      if (vendor && String(vendor).trim() && email && String(email).trim()) {
         sentReq.input('Vendor', sql.NVarChar(255), String(vendor).trim());
-        queryStr += ` AND (LOWER(LTRIM(RTRIM(VendorName))) = LOWER(LTRIM(RTRIM(@Vendor))) OR LOWER(LTRIM(RTRIM(VendorEmail))) = LOWER(LTRIM(RTRIM(@Vendor))))`;
+        sentReq.input('Email', sql.NVarChar(255), String(email).trim());
+        queryStr += ` AND (LOWER(LTRIM(RTRIM(VendorName))) = LOWER(LTRIM(RTRIM(@Vendor))) AND LOWER(LTRIM(RTRIM(VendorEmail))) = LOWER(LTRIM(RTRIM(@Email))))`;
+      } else if (vendorLookup) {
+        sentReq.input('VendorOrEmail', sql.NVarChar(255), vendorLookup);
+        queryStr += ` AND (LOWER(LTRIM(RTRIM(VendorName))) = LOWER(LTRIM(RTRIM(@VendorOrEmail))) OR LOWER(LTRIM(RTRIM(VendorEmail))) = LOWER(LTRIM(RTRIM(@VendorOrEmail))))`;
       }
       if (product && String(product).trim()) {
         sentReq.input('Product', sql.NVarChar(255), String(product).trim());
@@ -3143,21 +3498,29 @@ app.get('/api/supply-offer/rfq-context', async (req, res) => {
       }
     }
 
-    // 2.5 Fallback to query parameters if no RFQ found in SentSupplyOffers
-    if (!rfqData && (product || rfq)) {
-      rfqData = {
-        rfqReference: rfq || '',
-        opportunityId: req.query.prodId || '',
-        productName: product || '',
-        category: req.query.category || '',
-        grade: req.query.grade || '',
-        totalDemand: Number(req.query.demand) || 0,
-        uom: req.query.uom || 'MT',
-        destination: req.query.dest || '',
-        vendorName: vendor || '',
-        vendorEmail: req.query.email || '',
-        buyerEnquiriesCount: 1
-      };
+    // Never allow unverified fallback construction from tampered URL params
+    if (!rfqData) {
+      if (adminCheck.valid && (product || rfq)) {
+        rfqData = {
+          rfqReference: rfq || '',
+          opportunityId: req.query.prodId || '',
+          productName: product || '',
+          category: req.query.category || '',
+          grade: req.query.grade || '',
+          totalDemand: Number(req.query.demand) || 0,
+          uom: req.query.uom || 'MT',
+          destination: req.query.dest || '',
+          vendorName: vendor || '',
+          vendorEmail: email || '',
+          buyerEnquiriesCount: 1
+        };
+      } else {
+        return res.status(404).json({
+          success: false,
+          notFound: true,
+          message: 'We have nothing to show here.'
+        });
+      }
     }
 
     // 3. If rfqData found, look up anonymous buyer breakdown
@@ -3239,7 +3602,7 @@ app.get('/api/supply-offer/rfq-context', async (req, res) => {
 // -------------------------------------------------------------
 // GET /api/supply-offers/sent - Fetch all dispatched RFQ offers with submitted count
 // -------------------------------------------------------------
-app.get('/api/supply-offers/sent', async (req, res) => {
+app.get('/api/supply-offers/sent', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) {
@@ -3342,7 +3705,21 @@ app.get('/api/supply-offers/sent', async (req, res) => {
       ORDER BY s.SentAt DESC;
     `);
 
-    const records = result.recordset || [];
+    const records = (result.recordset || []).map((row) => ({
+      ...row,
+      SubmitOfferUrl: buildSignedSupplyOfferUrl('', {
+        rfq: row.RfqReference || '',
+        prodId: row.OpportunityId || '',
+        vendor: row.VendorName || '',
+        email: row.VendorEmail || '',
+        product: row.ProductName || '',
+        category: row.Category || '',
+        grade: row.Grade || '',
+        demand: Number(row.TotalDemand || 0),
+        uom: row.Uom || 'MT',
+        dest: row.Destination || ''
+      })
+    }));
     res.json({ success: true, data: records });
   } catch (err) {
     console.error("Error fetching sent supply offers:", err.message);
@@ -3353,7 +3730,7 @@ app.get('/api/supply-offers/sent', async (req, res) => {
 // -------------------------------------------------------------
 // GET /api/supply-offers/submitted - Fetch all submitted quotations from SupplyOfffertbl
 // -------------------------------------------------------------
-app.get('/api/supply-offers/submitted', async (req, res) => {
+app.get('/api/supply-offers/submitted', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) {
@@ -3436,7 +3813,7 @@ app.get('/api/supply-offers/submitted', async (req, res) => {
 // - Option C: 'multi-source-split' (Award %/MT volume across multiple vendors -> sets Status = 'Split Awarded', SentSupplyOffers = 'Closed / Won')
 // - Option D: 'reset' (Reopens evaluation -> sets Status = 'Quotation Received', SentSupplyOffers = 'Sent')
 // -------------------------------------------------------------
-app.post('/api/supply-offers/evaluate', async (req, res) => {
+app.post('/api/supply-offers/evaluate', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) {
@@ -3525,7 +3902,7 @@ app.post('/api/supply-offers/evaluate', async (req, res) => {
       if (winningQuote.VendorEmail) {
         (async () => {
           try {
-            const viewDocUrl = `${appBaseUrl}/supply-offer/view?offerRef=${encodeURIComponent(offerRef)}`;
+            const viewDocUrl = buildSignedOfferViewUrl(appBaseUrl, offerRef);
             const awardEmailHtml = `
               <div style="font-family: Arial, sans-serif; max-width: 650px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
                 <div style="background: linear-gradient(135deg, #0e7c86 0%, #065e66 100%); padding: 24px; color: #ffffff; text-align: center;">
@@ -3617,8 +3994,23 @@ app.post('/api/supply-offers/evaluate', async (req, res) => {
         (async () => {
           try {
             const demandVal = quote.TotalRequiredDemand || quote.OfferedQuantity || 0;
-            const reSubmitUrl = `${appBaseUrl}/vendor/supply-offer?mode=revise&rfq=${encodeURIComponent(quote.RfqReference)}&offerRef=${encodeURIComponent(quote.OfferReference)}&prodId=${encodeURIComponent(quote.OpportunityId || '')}&vendor=${encodeURIComponent(quote.VendorName)}&email=${encodeURIComponent(quote.VendorEmail || '')}&product=${encodeURIComponent(quote.ProductName)}&category=${encodeURIComponent(quote.Category || '')}&grade=${encodeURIComponent(quote.Grade || '')}&demand=${encodeURIComponent(demandVal)}&uom=${encodeURIComponent(quote.Uom || 'MT')}&dest=${encodeURIComponent(quote.Destination || '')}&counterRate=${encodeURIComponent(counterUnitPrice)}&prevRate=${encodeURIComponent(quote.OfferedUnitPrice || '')}`;
-            const viewDocUrl = `${appBaseUrl}/supply-offer/view?offerRef=${encodeURIComponent(quote.OfferReference)}`;
+            const reSubmitUrl = buildSignedSupplyOfferUrl(appBaseUrl, {
+              mode: 'revise',
+              rfq: quote.RfqReference || '',
+              offerRef: quote.OfferReference || '',
+              prodId: quote.OpportunityId || '',
+              vendor: quote.VendorName || '',
+              email: quote.VendorEmail || '',
+              product: quote.ProductName || '',
+              category: quote.Category || '',
+              grade: quote.Grade || '',
+              demand: demandVal,
+              uom: quote.Uom || 'MT',
+              dest: quote.Destination || '',
+              counterRate: counterUnitPrice,
+              prevRate: quote.OfferedUnitPrice || ''
+            }, '/vendor/supply-offer');
+            const viewDocUrl = buildSignedOfferViewUrl(appBaseUrl, quote.OfferReference);
             const counterHtml = `
               <div style="font-family: Arial, sans-serif; max-width: 650px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
                 <div style="background: linear-gradient(135deg, #f97316 0%, #ea580c 100%); padding: 24px; color: #ffffff; text-align: center;">
@@ -4404,7 +4796,7 @@ function buildBuyerOfferEmailHtml({ alloc, firstOffer = null, offerNumber = 1, a
 }
 
 // Generate or refresh buyer allocations for an awarded or selected quote (supports multiple seller offers per buyer/RFQ)
-app.post('/api/buyer-allocations/generate', async (req, res) => {
+app.post('/api/buyer-allocations/generate', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
@@ -4487,7 +4879,7 @@ app.post('/api/buyer-allocations/generate', async (req, res) => {
 });
 
 // Fetch allocations for admin view (strictly excludes orphaned or cancelled parent enquiries / deleted seller quotes)
-app.get('/api/buyer-allocations', async (req, res) => {
+app.get('/api/buyer-allocations', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) return res.json({ success: true, data: [] });
@@ -4526,7 +4918,7 @@ app.get('/api/buyer-allocations', async (req, res) => {
 });
 
 // Delete a specific buyer allocation record manually from Stage 7
-app.delete('/api/buyer-allocations/:ref', async (req, res) => {
+app.delete('/api/buyer-allocations/:ref', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
@@ -4679,7 +5071,7 @@ app.get('/api/buyer-allocations/view/:ref', async (req, res) => {
 
 // GET /api/commercial-evaluation/registered-buyers
 // Fetches ALL registered buyers for a product (from CollectiveEnquiries) and maps their sent quotations
-app.get('/api/commercial-evaluation/registered-buyers', async (req, res) => {
+app.get('/api/commercial-evaluation/registered-buyers', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) return res.json({ success: true, buyers: [] });
@@ -4753,7 +5145,7 @@ app.get('/api/commercial-evaluation/registered-buyers', async (req, res) => {
 
 // POST /api/buyer-allocations/send-quotations-to-buyer
 // Admin dispatches 1 or more anonymized seller quotations to selected (or all) registered buyers
-app.post('/api/buyer-allocations/send-quotations-to-buyer', async (req, res) => {
+app.post('/api/buyer-allocations/send-quotations-to-buyer', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
@@ -4920,7 +5312,7 @@ app.post('/api/buyer-allocations/send-quotations-to-buyer', async (req, res) => 
 });
 
 // Dispatch offer email to buyer ONLY when triggered from UI click (NEVER automatically)
-app.post('/api/buyer-allocations/send-email', async (req, res) => {
+app.post('/api/buyer-allocations/send-email', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
@@ -5240,8 +5632,24 @@ app.post('/api/buyer-allocations/respond', async (req, res) => {
     if (sellerQuote && sellerQuote.VendorEmail) {
       const targetRateForUrl = Number.isFinite(parsedNegPrice) && parsedNegPrice > 0 ? parsedNegPrice : (sellerQuote.OfferedUnitPrice || '');
       const demandVal = sellerQuote.TotalRequiredDemand || sellerQuote.OfferedQuantity || finalQty || 0;
-      const reviseUrl = `${appBaseUrl}/vendor/supply-offer?mode=revise&rfq=${encodeURIComponent(sellerQuote.RfqReference)}&offerRef=${encodeURIComponent(sellerQuote.OfferReference)}&allocRef=${encodeURIComponent(alloc.AllocationRef)}&prodId=${encodeURIComponent(sellerQuote.OpportunityId || '')}&vendor=${encodeURIComponent(sellerQuote.VendorName)}&email=${encodeURIComponent(sellerQuote.VendorEmail || '')}&product=${encodeURIComponent(sellerQuote.ProductName)}&category=${encodeURIComponent(sellerQuote.Category || '')}&grade=${encodeURIComponent(sellerQuote.Grade || '')}&demand=${encodeURIComponent(demandVal)}&uom=${encodeURIComponent(sellerQuote.Uom || alloc.Uom || 'MT')}&dest=${encodeURIComponent(sellerQuote.Destination || '')}&counterRate=${encodeURIComponent(targetRateForUrl)}&prevRate=${encodeURIComponent(sellerQuote.OfferedUnitPrice || '')}`;
-      const viewPdfUrl = `${appBaseUrl}/supply-offer/view?offerRef=${encodeURIComponent(sellerQuote.OfferReference)}`;
+      const reviseUrl = buildSignedSupplyOfferUrl(appBaseUrl, {
+        mode: 'revise',
+        rfq: sellerQuote.RfqReference || '',
+        offerRef: sellerQuote.OfferReference || '',
+        allocRef: alloc.AllocationRef || '',
+        prodId: sellerQuote.OpportunityId || '',
+        vendor: sellerQuote.VendorName || '',
+        email: sellerQuote.VendorEmail || '',
+        product: sellerQuote.ProductName || '',
+        category: sellerQuote.Category || '',
+        grade: sellerQuote.Grade || '',
+        demand: demandVal,
+        uom: sellerQuote.Uom || alloc.Uom || 'MT',
+        dest: sellerQuote.Destination || '',
+        counterRate: targetRateForUrl,
+        prevRate: sellerQuote.OfferedUnitPrice || ''
+      }, '/vendor/supply-offer');
+      const viewPdfUrl = buildSignedOfferViewUrl(appBaseUrl, sellerQuote.OfferReference);
 
       // Also keep seller's quote record updated on negotiation
       if (response === 'negotiate') {
@@ -5336,7 +5744,7 @@ app.post('/api/buyer-allocations/respond', async (req, res) => {
 
 // Admin decision on a buyer's negotiation request (Accept for Negotiation / Revised Offer / Decline Negotiation)
 // Emails BOTH Buyer (without disclosing Seller details) AND Seller (without disclosing Buyer details)
-app.post('/api/buyer-allocations/negotiation-decision', async (req, res) => {
+app.post('/api/buyer-allocations/negotiation-decision', verifyAdminToken, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });

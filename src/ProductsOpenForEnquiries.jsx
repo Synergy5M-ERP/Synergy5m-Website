@@ -10,6 +10,7 @@ import {
   Info
 } from 'lucide-react';
 import './ProductsOpenForEnquiries.css';
+import { DpdpConsentField, DpdpLegalModal } from './components/DpdpCompliance';
 
 export default function ProductsOpenForEnquiries({ embedded = false }) {
   const [products, setProducts] = useState([]);
@@ -24,6 +25,7 @@ export default function ProductsOpenForEnquiries({ embedded = false }) {
   // Modal States
   const [activeDetailsProduct, setActiveDetailsProduct] = useState(null);
   const [activeEnquiryProduct, setActiveEnquiryProduct] = useState(null);
+  const [legalModalTab, setLegalModalTab] = useState(null);
 
   // Enquiry Submission Form State
   const [enquiryForm, setEnquiryForm] = useState({
@@ -35,7 +37,8 @@ export default function ProductsOpenForEnquiries({ embedded = false }) {
     deliveryLocation: '',
     region: 'Domestic',
     targetDeliveryDate: '',
-    comments: ''
+    comments: '',
+    dpdpConsent: false
   });
   const [submittingEnquiry, setSubmittingEnquiry] = useState(false);
   const [toastMessage, setToastMessage] = useState(null);
@@ -181,12 +184,20 @@ export default function ProductsOpenForEnquiries({ embedded = false }) {
       }
     }
 
+    if (!enquiryForm.dpdpConsent) {
+      setToastMessage('Please accept the DPDP Privacy Notice & Consent checkbox before submitting.');
+      setTimeout(() => setToastMessage(null), 4000);
+      return;
+    }
+
     setSubmittingEnquiry(true);
     const payload = {
       productId: activeEnquiryProduct.id,
       productName: activeEnquiryProduct.productMaster?.productName,
       uom: activeEnquiryProduct.productMaster?.uom || 'MT',
-      ...enquiryForm
+      ...enquiryForm,
+      dpdpConsent: true,
+      dpdpConsentAt: new Date().toISOString()
     };
 
     try {
@@ -214,7 +225,8 @@ export default function ProductsOpenForEnquiries({ embedded = false }) {
         deliveryLocation: '',
         region: 'Domestic',
         targetDeliveryDate: '',
-        comments: ''
+        comments: '',
+        dpdpConsent: false
       });
       setToastMessage(
         data.message || 'Thank you! Your collective buy enquiry has been received.'
@@ -799,6 +811,14 @@ export default function ProductsOpenForEnquiries({ embedded = false }) {
                 />
               </div>
 
+              <DpdpConsentField
+                purpose="evaluating and aggregating your collective buying product enquiry"
+                checked={Boolean(enquiryForm.dpdpConsent)}
+                onChange={(e) => setEnquiryForm({ ...enquiryForm, dpdpConsent: e.target.checked })}
+                onOpenLegal={(tab) => setLegalModalTab(tab)}
+                compact
+              />
+
               <button
                 type="submit"
                 disabled={submittingEnquiry}
@@ -825,6 +845,12 @@ export default function ProductsOpenForEnquiries({ embedded = false }) {
           <span>{toastMessage}</span>
         </div>
       )}
+
+      <DpdpLegalModal
+        isOpen={Boolean(legalModalTab)}
+        initialTab={legalModalTab || 'privacy'}
+        onClose={() => setLegalModalTab(null)}
+      />
     </div>
   );
 }

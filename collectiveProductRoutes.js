@@ -606,6 +606,22 @@ router.post('/public/enquiries', async (req, res) => {
       }
     }
 
+    if (req.body && req.body.dpdpConsent) {
+      try {
+        await pool.request()
+          .input('FormType', sql.NVarChar(80), 'collective_buy_enquiry')
+          .input('Email', sql.NVarChar(150), enquiryRecord.email)
+          .input('CompanyName', sql.NVarChar(200), enquiryRecord.companyName)
+          .query(`
+            IF OBJECT_ID('dbo.DpdpConsentLogs', 'U') IS NOT NULL
+              INSERT INTO dbo.DpdpConsentLogs (FormType, Email, CompanyName, ConsentGiven, ConsentedAt, PolicyVersion)
+              VALUES (@FormType, @Email, @CompanyName, 1, GETDATE(), 'DPDP-2023-v1');
+          `);
+      } catch (consentErr) {
+        // Non-blocking audit log
+      }
+    }
+
     // Send confirmation email to the entered email of buyer with seller in CC
     (async () => {
       try {

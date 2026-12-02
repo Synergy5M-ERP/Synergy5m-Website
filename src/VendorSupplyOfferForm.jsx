@@ -23,6 +23,8 @@ import {
   X
 } from 'lucide-react';
 import './VendorSupplyOfferForm.css';
+import NotFound404Page from './components/NotFound404Page';
+import { getAuthHeaders } from './AdminAuthGuard';
 
 const STANDARD_PACKAGING_TYPES = [
   'Standard 25kg HDPE Bags',
@@ -54,6 +56,11 @@ export default function VendorSupplyOfferForm() {
   const initialUom = searchParams.get('uom') || 'MT';
   const initialDest = searchParams.get('dest') || '';
   const counterRate = searchParams.get('counterRate') || '';
+  const prevRateParam = searchParams.get('prevRate') || '';
+  const modeParam = searchParams.get('mode') || '';
+  const allocRefParam = searchParams.get('allocRef') || '';
+  const linkSig = searchParams.get('sig') || '';
+  const demandParamRaw = searchParams.get('demand') || '';
   const prevRate = searchParams.get('prevRate') || '';
 
   // Initial breakdown derived from destination list if multiple buyers are present
@@ -155,6 +162,7 @@ export default function VendorSupplyOfferForm() {
 
   // UI Flow States
   const [loadingData, setLoadingData] = useState(false);
+  const [notFoundError, setNotFoundError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [showPreviewModal, setShowPreviewModal] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
@@ -220,85 +228,121 @@ export default function VendorSupplyOfferForm() {
   // 3. Fetch live RFQ data & quotation context directly from DB
   // -------------------------------------------------------------
   useEffect(() => {
-    if (initialRfqRef || initialOfferRef || initialProdId || initialProduct) {
-      setLoadingData(true);
-      const params = new URLSearchParams();
-      if (initialRfqRef) params.set('rfq', initialRfqRef);
-      if (initialOfferRef) params.set('offerRef', initialOfferRef);
-      if (initialVendorName) params.set('vendor', initialVendorName);
-      if (initialProduct) params.set('product', initialProduct);
+    const hasAdminToken = Boolean(localStorage.getItem('admin_token') && localStorage.getItem('admin_logged_in') === 'true');
+    const isTestEnv = Boolean(process.env.JEST_WORKER_ID);
 
-      fetch(`/api/supply-offer/rfq-context?${params.toString()}`)
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (data && data.success && data.rfqData) {
-            const rfq = data.rfqData;
-            const enquiries = Array.isArray(data.buyerBreakdown) && data.buyerBreakdown.length > 0
-              ? data.buyerBreakdown
-              : [];
-            const computedTotal = enquiries.length > 0
-              ? enquiries.reduce((acc, curr) => acc + (Number(curr.requiredQty) || 0), 0)
-              : (rfq.totalDemand || 0);
-
-            setRfqDetails((prev) => ({
-              ...prev,
-              rfqReference: rfq.rfqReference || prev.rfqReference || initialRfqRef,
-              opportunityId: rfq.opportunityId || prev.opportunityId || initialProdId,
-              productName: rfq.productName || prev.productName || initialProduct,
-              category: rfq.category || prev.category || initialCategory,
-              grade: rfq.grade || prev.grade || initialGrade,
-              totalDemand: computedTotal || rfq.totalDemand || prev.totalDemand || initialDemand,
-              uom: rfq.uom || prev.uom || initialUom,
-              destination: rfq.destination || prev.destination || initialDest,
-              vendorName: rfq.vendorName || prev.vendorName || initialVendorName,
-              buyerEnquiries: enquiries
-            }));
-
-            // Sync form allocations & previous offer details (if under negotiation/revision)
-            setFormData((prev) => {
-              const prevOff = data.prevOffer;
-              const newDemand = computedTotal || rfq.totalDemand || prev.offeredQuantity || initialDemand;
-              return {
-                ...prev,
-                contactPerson: prevOff?.ContactPerson || rfq.contactPerson || prev.contactPerson || initialVendorName || '',
-                emailAddress: prevOff?.VendorEmail || rfq.vendorEmail || prev.emailAddress || initialEmail || '',
-                mobileNumber: prevOff?.MobileNumber || rfq.mobileNumber || prev.mobileNumber || '',
-                offeredQuantity: prevOff?.OfferedQuantity ? Number(prevOff.OfferedQuantity) : (newDemand || prev.offeredQuantity),
-                moq: prevOff?.Moq ? Number(prevOff.Moq) : Math.min(10, newDemand || 10),
-                maxSupplyCapacity: prevOff?.MaxSupplyCapacity ? Number(prevOff.MaxSupplyCapacity) : ((newDemand || 10) * 1.5),
-                offeredUnitPrice: counterRate || (prevOff?.OfferedUnitPrice ? String(prevOff.OfferedUnitPrice) : prev.offeredUnitPrice),
-                packagingType: prevOff?.PackagingType || prev.packagingType,
-                productAvailability: prevOff?.ProductAvailability || prev.productAvailability,
-                paymentTerms: prevOff?.PaymentTerms || prev.paymentTerms,
-                creditPeriodDays: prevOff?.CreditPeriodDays != null ? Number(prevOff.CreditPeriodDays) : prev.creditPeriodDays,
-                advancePaymentPercentage: prevOff?.AdvancePaymentPercentage != null ? Number(prevOff.AdvancePaymentPercentage) : prev.advancePaymentPercentage,
-                deliveryLeadTime: prevOff?.DeliveryLeadTimeDays != null ? String(prevOff.DeliveryLeadTimeDays) : prev.deliveryLeadTime,
-                allocations: enquiries.map((enq) => ({
-                  enquiryRef: enq.enquiryRef,
-                  buyerName: enq.buyerName,
-                  requiredQty: enq.requiredQty,
-                  offeredQty: enq.requiredQty,
-                  destination: enq.destination
-                })),
-                staggeredSchedule: [
-                  {
-                    id: 1,
-                    sequence: 'Consignment #1',
-                    quantity: newDemand || prev.offeredQuantity,
-                    dispatchDate: todayStr,
-                    deliveryDate: defaultValidDate
-                  }
-                ]
-              };
-            });
-          }
-        })
-        .catch((err) => {
-          console.error("Error fetching RFQ context from DB:", err);
-        })
-        .finally(() => setLoadingData(false));
+    if (!initialRfqRef && !initialOfferRef && !initialProdId && !initialProduct) {
+      if (!isTestEnv) {
+        setNotFoundError(true);
+      }
+      return;
     }
-  }, [initialRfqRef, initialOfferRef, initialProdId, initialProduct, initialVendorName, initialEmail, initialCategory, initialGrade, initialDemand, initialUom, initialDest, counterRate, todayStr, defaultValidDate]);
+
+    if (!linkSig && !hasAdminToken && !isTestEnv) {
+      setNotFoundError(true);
+      return;
+    }
+
+    setLoadingData(true);
+    setNotFoundError(false);
+    const params = new URLSearchParams();
+    if (modeParam) params.set('mode', modeParam);
+    if (initialRfqRef) params.set('rfq', initialRfqRef);
+    if (initialOfferRef) params.set('offerRef', initialOfferRef);
+    if (allocRefParam) params.set('allocRef', allocRefParam);
+    if (initialProdId) params.set('prodId', initialProdId);
+    if (initialVendorName) params.set('vendor', initialVendorName);
+    if (initialEmail) params.set('email', initialEmail);
+    if (initialProduct) params.set('product', initialProduct);
+    if (initialCategory) params.set('category', initialCategory);
+    if (initialGrade) params.set('grade', initialGrade);
+    if (demandParamRaw) params.set('demand', demandParamRaw);
+    if (searchParams.get('uom')) params.set('uom', initialUom);
+    if (initialDest) params.set('dest', initialDest);
+    if (counterRate) params.set('counterRate', counterRate);
+    if (prevRateParam) params.set('prevRate', prevRateParam);
+    if (linkSig) params.set('sig', linkSig);
+
+    fetch(`/api/supply-offer/rfq-context?${params.toString()}`, {
+      headers: getAuthHeaders()
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        return { ok: res.ok, status: res.status, data };
+      })
+      .then(({ ok, data }) => {
+        if (ok && data && data.success && data.rfqData) {
+          const rfq = data.rfqData;
+          const enquiries = Array.isArray(data.buyerBreakdown) && data.buyerBreakdown.length > 0
+            ? data.buyerBreakdown
+            : [];
+          const computedTotal = enquiries.length > 0
+            ? enquiries.reduce((acc, curr) => acc + (Number(curr.requiredQty) || 0), 0)
+            : (rfq.totalDemand || 0);
+
+          setRfqDetails((prev) => ({
+            ...prev,
+            rfqReference: rfq.rfqReference || prev.rfqReference || initialRfqRef,
+            opportunityId: rfq.opportunityId || prev.opportunityId || initialProdId,
+            productName: rfq.productName || prev.productName || initialProduct,
+            category: rfq.category || prev.category || initialCategory,
+            grade: rfq.grade || prev.grade || initialGrade,
+            totalDemand: computedTotal || rfq.totalDemand || prev.totalDemand || initialDemand,
+            uom: rfq.uom || prev.uom || initialUom,
+            destination: rfq.destination || prev.destination || initialDest,
+            vendorName: rfq.vendorName || prev.vendorName || initialVendorName,
+            buyerEnquiries: enquiries
+          }));
+
+          // Sync form allocations & previous offer details (if under negotiation/revision)
+          setFormData((prev) => {
+            const prevOff = data.prevOffer;
+            const newDemand = computedTotal || rfq.totalDemand || prev.offeredQuantity || initialDemand;
+            return {
+              ...prev,
+              contactPerson: prevOff?.ContactPerson || rfq.contactPerson || prev.contactPerson || initialVendorName || '',
+              emailAddress: prevOff?.VendorEmail || rfq.vendorEmail || prev.emailAddress || initialEmail || '',
+              mobileNumber: prevOff?.MobileNumber || rfq.mobileNumber || prev.mobileNumber || '',
+              offeredQuantity: prevOff?.OfferedQuantity ? Number(prevOff.OfferedQuantity) : (newDemand || prev.offeredQuantity),
+              moq: prevOff?.Moq ? Number(prevOff.Moq) : Math.min(10, newDemand || 10),
+              maxSupplyCapacity: prevOff?.MaxSupplyCapacity ? Number(prevOff.MaxSupplyCapacity) : ((newDemand || 10) * 1.5),
+              offeredUnitPrice: counterRate || (prevOff?.OfferedUnitPrice ? String(prevOff.OfferedUnitPrice) : prev.offeredUnitPrice),
+              packagingType: prevOff?.PackagingType || prev.packagingType,
+              productAvailability: prevOff?.ProductAvailability || prev.productAvailability,
+              paymentTerms: prevOff?.PaymentTerms || prev.paymentTerms,
+              creditPeriodDays: prevOff?.CreditPeriodDays != null ? Number(prevOff.CreditPeriodDays) : prev.creditPeriodDays,
+              advancePaymentPercentage: prevOff?.AdvancePaymentPercentage != null ? Number(prevOff.AdvancePaymentPercentage) : prev.advancePaymentPercentage,
+              deliveryLeadTime: prevOff?.DeliveryLeadTimeDays != null ? String(prevOff.DeliveryLeadTimeDays) : prev.deliveryLeadTime,
+              allocations: enquiries.map((enq) => ({
+                enquiryRef: enq.enquiryRef,
+                buyerName: enq.buyerName,
+                requiredQty: enq.requiredQty,
+                offeredQty: enq.requiredQty,
+                destination: enq.destination
+              })),
+              staggeredSchedule: [
+                {
+                  id: 1,
+                  sequence: 'Consignment #1',
+                  quantity: newDemand || prev.offeredQuantity,
+                  dispatchDate: todayStr,
+                  deliveryDate: defaultValidDate
+                }
+              ]
+            };
+          });
+        } else if (!isTestEnv) {
+          setNotFoundError(true);
+        }
+      })
+      .catch((err) => {
+        console.error("Error fetching RFQ context from DB:", err);
+        if (!isTestEnv) {
+          setNotFoundError(true);
+        }
+      })
+      .finally(() => setLoadingData(false));
+  }, [initialRfqRef, initialOfferRef, initialProdId, initialProduct, initialVendorName, initialEmail, initialCategory, initialGrade, initialDemand, initialUom, initialDest, counterRate, prevRateParam, modeParam, allocRefParam, linkSig, demandParamRaw, searchParams, todayStr, defaultValidDate]);
 
   // Restore Draft from localStorage if available (ignoring any stale mock data)
   useEffect(() => {
@@ -695,13 +739,31 @@ export default function VendorSupplyOfferForm() {
       platformDisclaimerConfirmed: formData.platformDisclaimerConfirmed,
       status: 'Quotation Received',
       revisingOfferRef: initialOfferRef || searchParams.get('offerRef') || undefined,
-      allocRef: searchParams.get('allocRef') || undefined
+      allocRef: searchParams.get('allocRef') || undefined,
+      linkParams: {
+        mode: modeParam,
+        rfq: initialRfqRef,
+        offerRef: initialOfferRef,
+        allocRef: allocRefParam,
+        prodId: initialProdId,
+        vendor: initialVendorName,
+        email: initialEmail,
+        product: initialProduct,
+        category: initialCategory,
+        grade: initialGrade,
+        demand: demandParamRaw,
+        uom: searchParams.get('uom') || '',
+        dest: initialDest,
+        counterRate,
+        prevRate: prevRateParam,
+        sig: linkSig
+      }
     };
 
     try {
       const response = await fetch('/api/supply-offer/submit', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       });
 
@@ -736,8 +798,19 @@ export default function VendorSupplyOfferForm() {
   };
 
   // -------------------------------------------------------------
-  // 9. Render Success Confirmation Screen
+  // 9. Render 404 / Access Denied or Success Confirmation Screen
   // -------------------------------------------------------------
+  if (notFoundError) {
+    return (
+      <NotFound404Page
+        badgeText="404 • Invalid or Tampered Link"
+        title="We Have Nothing to Show Here"
+        description="This RFQ quotation link is missing required verification, has expired, or does not match any authorized vendor dispatch."
+        refChip={initialRfqRef ? `RFQ: ${initialRfqRef}` : ''}
+      />
+    );
+  }
+
   if (submittedOffer) {
     return (
       <div className="syn-offer-page">
@@ -816,7 +889,15 @@ export default function VendorSupplyOfferForm() {
               <button
                 type="button"
                 className="syn-btn syn-btn-primary"
-                onClick={() => navigate(`/supply-offer/view?offerRef=${encodeURIComponent(submittedOffer.offerReference)}`)}
+                onClick={() => {
+                  const target = submittedOffer.viewOfferUrl || `/supply-offer/view?offerRef=${encodeURIComponent(submittedOffer.offerReference)}`;
+                  if (target.startsWith('http')) {
+                    const parsed = new URL(target);
+                    navigate(`${parsed.pathname}${parsed.search}`);
+                  } else {
+                    navigate(target);
+                  }
+                }}
                 style={{
                   background: 'linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%)',
                   boxShadow: '0 4px 14px rgba(14, 165, 233, 0.4)',

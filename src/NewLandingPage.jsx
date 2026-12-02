@@ -28,6 +28,7 @@ import Logo from "./synlogo.png";
 import "./NewLandingPage.css";
 import ERPModulesBook from "./Erpmodulesbook";
 import ProductsOpenForEnquiries from "./ProductsOpenForEnquiries";
+import { DpdpConsentField, DpdpLegalModal } from "./components/DpdpCompliance";
 import CollectiveBuyShowcase from "./CollectiveBuyShowcase";
 import logo from "./synlogo.png";
 import sd1 from "./assets/sale1.png"
@@ -1572,6 +1573,7 @@ function NewLandingPage() {
   const [activeERP, setActiveERP] = useState(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [modal, setModal] = useState(null);
+  const [legalModalTab, setLegalModalTab] = useState(null);
   const [rolePrompt, setRolePrompt] = useState(null);
   const [categories] = useState(defaultItemCategories);
   const [units, setUnits] = useState([]);
@@ -1682,6 +1684,11 @@ function NewLandingPage() {
       formData.set("mobile", `${countryCode} ${mobileNumber}`);
     }
 
+    // Record explicit DPDP Act 2023 consent metadata
+    const hasConsent = Boolean(formData.get("dpdpConsent"));
+    formData.set("dpdpConsent", hasConsent ? "true" : "false");
+    formData.set("dpdpConsentAt", new Date().toISOString());
+
     if (formType === "buyer" || formType === "seller") {
       // Final safety check: do NOT save if any email already exists
       const emailsToCheck = [
@@ -1761,6 +1768,7 @@ function NewLandingPage() {
         });
       } else {
         const jsonObject = Object.fromEntries(formData.entries());
+        jsonObject.dpdpConsent = formData.get("dpdpConsent") === "true";
         response = await fetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -2547,7 +2555,19 @@ function NewLandingPage() {
             All Rights Reserved.
           </span>
           <span>|</span>
-          <span>Privacy Policy &nbsp;|&nbsp; Terms of Use</span>
+          <span className="dpdp-footer-links">
+            <button type="button" className="dpdp-footer-btn" onClick={() => setLegalModalTab("privacy")}>
+              Privacy Policy
+            </button>
+            <span>|</span>
+            <button type="button" className="dpdp-footer-btn" onClick={() => setLegalModalTab("terms")}>
+              Terms of Use
+            </button>
+            <span>|</span>
+            <button type="button" className="dpdp-footer-btn" onClick={() => setLegalModalTab("rights")}>
+              DPDP Data Rights
+            </button>
+          </span>
         </div>
       </footer>
 
@@ -2641,6 +2661,10 @@ function NewLandingPage() {
               mobileNumber={mobileNumber}
               setMobileNumber={setMobileNumber}
             />
+            <DpdpConsentField
+              purpose="verifying your company profile and coordinating buyer requirements on Business Connect"
+              onOpenLegal={(tab) => setLegalModalTab(tab)}
+            />
             <div className="form-actions">
               <button className="blue-btn" type="submit">
                 Submit for Verification <ArrowRight size={16} />
@@ -2667,6 +2691,10 @@ function NewLandingPage() {
               setCountryCode={setCountryCode}
               mobileNumber={mobileNumber}
               setMobileNumber={setMobileNumber}
+            />
+            <DpdpConsentField
+              purpose="verifying your supplier registration and listing your industrial products on Business Connect"
+              onOpenLegal={(tab) => setLegalModalTab(tab)}
             />
             <div className="form-actions">
               <button className="blue-btn" type="submit">
@@ -2793,6 +2821,11 @@ function NewLandingPage() {
                 </Field>
               </div>
             </div>
+
+            <DpdpConsentField
+              purpose="provisioning and managing your SYN ERP 10 trial account"
+              onOpenLegal={(tab) => setLegalModalTab(tab)}
+            />
 
             <div className="form-actions">
               <button className="blue-btn" type="submit">
@@ -2957,6 +2990,15 @@ function NewLandingPage() {
                 </Field>
               </div>
 
+              <DpdpConsentField
+                purpose={
+                  modal === "demo"
+                    ? "scheduling your SYN ERP 10 live demonstration and contacting your business team"
+                    : "responding to your enquiry and discussing Synergy5M consulting/platform services"
+                }
+                onOpenLegal={(tab) => setLegalModalTab(tab)}
+              />
+
               <div className="form-actions">
                 <button className="blue-btn" type="submit">
                   {modal === "demo" ? "Schedule Live Demo" : "Submit Enquiry"}{" "}
@@ -3008,6 +3050,12 @@ function NewLandingPage() {
           </div>
         </div>
       )}
+
+      <DpdpLegalModal
+        isOpen={Boolean(legalModalTab)}
+        initialTab={legalModalTab || "privacy"}
+        onClose={() => setLegalModalTab(null)}
+      />
     </div>
   );
 }

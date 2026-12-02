@@ -4,7 +4,6 @@ import {
   ShieldCheck,
   Clock,
   CheckCircle2,
-  AlertTriangle,
   Printer,
   XCircle,
   Building,
@@ -15,6 +14,7 @@ import {
   ExternalLink
 } from 'lucide-react';
 import './BuyerOfferViewPage.css';
+import NotFound404Page from './components/NotFound404Page';
 
 export default function BuyerOfferViewPage() {
   const { allocationId } = useParams();
@@ -176,16 +176,12 @@ export default function BuyerOfferViewPage() {
 
   if (error || !allocation) {
     return (
-      <div className="bov-error-wrapper">
-        <div className="bov-error-card">
-          <AlertTriangle size={36} className="text-amber-500" />
-          <h2>Offer Unavailable</h2>
-          <p>{error || 'The requested allocation offer could not be found or has expired.'}</p>
-          <a href="https://synergy5m.com/" className="bov-btn-primary">
-            Return to Marketplace
-          </a>
-        </div>
-      </div>
+      <NotFound404Page
+        badgeText="404 • Offer Unavailable"
+        title="We Have Nothing to Show Here"
+        description={error || 'The requested buyer allocation offer could not be found, has expired, or is restricted.'}
+        refChip={refParam ? `Ref: ${refParam}` : ''}
+      />
     );
   }
 

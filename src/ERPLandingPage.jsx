@@ -55,6 +55,7 @@ import {
   LucideSunMedium,
 } from "lucide-react";
 import Logo from "./logo (1).png";
+import { DpdpConsentField, DpdpLegalModal } from "./components/DpdpCompliance";
 
 const EnhancedERPPage = () => {
   const [activeModule, setActiveModule] = useState(null);
@@ -424,6 +425,7 @@ const EnhancedERPPage = () => {
   const [submitStatus, setSubmitStatus] = useState(null);
   const [selectedCard, setSelectedCard] = useState(0);
   const [isChatOpen, setIsChatOpen] = useState(false);
+  const [legalModalTab, setLegalModalTab] = useState(null);
 
   const handleChange = (e) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });
@@ -843,6 +845,12 @@ const EnhancedERPPage = () => {
                 />
               </div>
             </div>
+
+            <DpdpConsentField
+              purpose="scheduling your SYN ERP 10 demonstration and responding to your enquiry"
+              onOpenLegal={(tab) => setLegalModalTab(tab)}
+              compact
+            />
 
             <button
               className="btn-submit"
@@ -1487,9 +1495,26 @@ const EnhancedERPPage = () => {
           </div>
         </div>
         <div className="copyright">
-          &copy; {new Date().getFullYear()} Synergy. All rights reserved.
+          &copy; {new Date().getFullYear()} Synergy. All rights reserved. &nbsp;|&nbsp;{' '}
+          <button type="button" className="dpdp-footer-btn" onClick={() => setLegalModalTab("privacy")}>
+            Privacy Policy
+          </button>
+          {' '}|{' '}
+          <button type="button" className="dpdp-footer-btn" onClick={() => setLegalModalTab("terms")}>
+            Terms of Use
+          </button>
+          {' '}|{' '}
+          <button type="button" className="dpdp-footer-btn" onClick={() => setLegalModalTab("rights")}>
+            DPDP Data Rights
+          </button>
         </div>
       </footer>
+
+      <DpdpLegalModal
+        isOpen={Boolean(legalModalTab)}
+        initialTab={legalModalTab || "privacy"}
+        onClose={() => setLegalModalTab(null)}
+      />
     </div>
   );
 };

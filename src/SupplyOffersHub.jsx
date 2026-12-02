@@ -42,6 +42,7 @@ import './AdminAddProduct.css';
 import './SupplyOffersHub.css';
 import { confirmDelete, showDeleteAlert } from './utils/confirmDelete';
 import { computeOfferValuationBreakdown } from './utils/offerValuation';
+import { getAuthHeaders, handleAuthError } from './AdminAuthGuard';
 
 export default function SupplyOffersHub({ defaultTab = 'sent' }) {
   const navigate = useNavigate();
@@ -118,8 +119,8 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     setError(null);
     try {
       const [sentRes, subRes] = await Promise.all([
-        fetch('/api/supply-offers/sent').then(r => r.json()).catch(() => ({ success: false, data: [] })),
-        fetch('/api/supply-offers/submitted').then(r => r.json()).catch(() => ({ success: false, data: [] }))
+        fetch('/api/supply-offers/sent', { headers: getAuthHeaders() }).then(r => r.json()).catch(() => ({ success: false, data: [] })),
+        fetch('/api/supply-offers/submitted', { headers: getAuthHeaders() }).then(r => r.json()).catch(() => ({ success: false, data: [] }))
       ]);
 
       if (sentRes.success && Array.isArray(sentRes.data)) {
@@ -511,9 +512,10 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     try {
       const res = await fetch('/api/supply-offers/evaluate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       });
+      if (handleAuthError(res.status, navigate)) return;
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.message || 'Failed to process evaluation action.');
@@ -530,7 +532,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
         try {
           await fetch('/api/buyer-allocations/generate', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
               rfqReference: payload.rfqReference,
               productName: payload.productName,
@@ -563,10 +565,14 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     setRegisteredBuyersLoading(true);
     try {
       const [allocRes, buyersRes] = await Promise.all([
-        fetch(`/api/buyer-allocations?rfqReference=${encodeURIComponent(rfq)}&productName=${encodeURIComponent(prod)}`)
+        fetch(`/api/buyer-allocations?rfqReference=${encodeURIComponent(rfq)}&productName=${encodeURIComponent(prod)}`, {
+          headers: getAuthHeaders()
+        })
           .then(r => r.json())
           .catch(() => ({ success: false, data: [] })),
-        fetch(`/api/commercial-evaluation/registered-buyers?rfqReference=${encodeURIComponent(rfq)}&productName=${encodeURIComponent(prod)}`)
+        fetch(`/api/commercial-evaluation/registered-buyers?rfqReference=${encodeURIComponent(rfq)}&productName=${encodeURIComponent(prod)}`, {
+          headers: getAuthHeaders()
+        })
           .then(r => r.json())
           .catch(() => ({ success: false, buyers: [] }))
       ]);
@@ -619,7 +625,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     try {
       const res = await fetch('/api/buyer-allocations/send-quotations-to-buyer', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           rfqReference: activeEvalGroup.rfqReference,
           productName: activeEvalGroup.productName,
@@ -653,7 +659,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     try {
       const res = await fetch('/api/buyer-allocations/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           rfqReference: activeEvalGroup.rfqReference,
           productName: activeEvalGroup.productName,
@@ -694,7 +700,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     try {
       const res = await fetch('/api/buyer-allocations/send-email', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ allocationRef })
       });
       const data = await res.json();
@@ -723,7 +729,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     try {
       const res = await fetch('/api/buyer-allocations/negotiation-decision', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           allocationRef: buyerNegModal.allocation.AllocationRef,
           decision,
@@ -764,7 +770,8 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     setActionSuccess('');
     try {
       const res = await fetch(`/api/buyer-allocations/${encodeURIComponent(allocationRef)}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: getAuthHeaders()
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
@@ -1614,9 +1621,9 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                     <button
                       type="button"
                       className="soh-btn-primary"
-                      onClick={() => navigate('/supply-offer')}
+                      onClick={() => setActiveTab('sent')}
                     >
-                      Open Supply Offer Form
+                      View Dispatched RFQs
                     </button>
                   </div>
                 ) : (

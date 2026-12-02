@@ -473,8 +473,8 @@ export default function AdminAddProduct({ initialTab }) {
   const loadSupplyMetrics = useCallback(async () => {
     try {
       const [sentRes, subRes] = await Promise.all([
-        fetch('/api/supply-offers/sent').then(r => r.json()).catch(() => ({ success: false, data: [] })),
-        fetch('/api/supply-offers/submitted').then(r => r.json()).catch(() => ({ success: false, data: [] }))
+        fetch('/api/supply-offers/sent', { headers: getAuthHeaders() }).then(r => r.json()).catch(() => ({ success: false, data: [] })),
+        fetch('/api/supply-offers/submitted', { headers: getAuthHeaders() }).then(r => r.json()).catch(() => ({ success: false, data: [] }))
       ]);
 
       const sentData = (sentRes.success && Array.isArray(sentRes.data)) ? sentRes.data : [];

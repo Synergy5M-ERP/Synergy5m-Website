@@ -24,19 +24,20 @@ describe('SupplyOfferViewPage Not Found UI', () => {
     render(<SupplyOfferViewPage />);
 
     await waitFor(() => {
-      expect(screen.getByText('Quotation Not Found')).toBeInTheDocument();
+      expect(screen.getByText(/Quotation Not Found/i)).toBeInTheDocument();
     });
 
-    expect(screen.getByText('Unable to Locate This Quotation')).toBeInTheDocument();
+    expect(screen.getByText('We Have Nothing to Show Here')).toBeInTheDocument();
     expect(screen.getByText('404')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Return Home/i })).toBeInTheDocument();
   });
 
-  test('displays offerRef chip and Retry Lookup button when quotation is not found, and retries fetch', async () => {
+  test('displays offerRef chip and Retry Lookup button when transient lookup fails, and retries fetch', async () => {
     mockParams = { offerRef: 'OFF-MISSING-99' };
     global.fetch = jest.fn(() =>
       Promise.resolve({
         ok: true,
+        status: 200,
         json: () => Promise.resolve({ success: false, message: 'Quotation record expired or deleted.' })
       })
     );
@@ -44,7 +45,7 @@ describe('SupplyOfferViewPage Not Found UI', () => {
     render(<SupplyOfferViewPage />);
 
     await waitFor(() => {
-      expect(screen.getByText('Unable to Locate This Quotation')).toBeInTheDocument();
+      expect(screen.getByText('We Have Nothing to Show Here')).toBeInTheDocument();
     });
 
     expect(screen.getByText('Ref: OFF-MISSING-99')).toBeInTheDocument();
