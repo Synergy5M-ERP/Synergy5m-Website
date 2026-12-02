@@ -623,7 +623,8 @@ export default function VendorSupplyOfferForm() {
       declarationConfirmed: formData.declarationConfirmed,
       platformDisclaimerConfirmed: formData.platformDisclaimerConfirmed,
       status: 'Quotation Received',
-      revisingOfferRef: initialOfferRef || searchParams.get('offerRef') || undefined
+      revisingOfferRef: initialOfferRef || searchParams.get('offerRef') || undefined,
+      allocRef: searchParams.get('allocRef') || undefined
     };
 
     try {

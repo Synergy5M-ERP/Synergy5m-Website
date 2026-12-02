@@ -1850,7 +1850,7 @@ function NewLandingPage() {
                 HOME
               </button>
               <button className="nav-link" onClick={() => scrollTo("erp")}>
-                ERP SOFTWARE
+                ERP
               </button>
               <button
                 className="nav-link"
@@ -1863,14 +1863,14 @@ function NewLandingPage() {
                   fontWeight: 700
                 }}
               >
-                COLLECTIVE BUY
+                AGGREGATE BUYING
 
               </button>
               <button className="nav-link" onClick={() => scrollTo("connect")}>
-                BUYING & SELLING
+                TRADING
               </button>
               <button className="nav-link" onClick={() => scrollTo("consulting")}>
-                MANAGEMENT CONSULTING
+                CONSULTING
               </button>
 
 

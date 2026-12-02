@@ -25,7 +25,6 @@ import {
   Database,
   Inbox,
   FileCheck,
-  VenusAndMarsIcon,
   Award,
   Scale,
   MessageSquare,
@@ -36,7 +35,8 @@ import {
   Printer,
   Download,
   Table as TableIcon,
-  LayoutGrid
+  LayoutGrid,
+  Trash2
 } from 'lucide-react';
 import './AdminAddProduct.css';
 import './SupplyOffersHub.css';
@@ -93,6 +93,22 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
   const [allocationsGenerating, setAllocationsGenerating] = useState(false);
   const [emailSendingState, setEmailSendingState] = useState({});
   const [emailConfirmModal, setEmailConfirmModal] = useState(null); // { allocation }
+  const [buyerNegModal, setBuyerNegModal] = useState(null); // { allocation }
+  const [buyerNegPrice, setBuyerNegPrice] = useState('');
+  const [buyerNegRemarks, setBuyerNegRemarks] = useState('');
+  const [buyerNegSendEmail, setBuyerNegSendEmail] = useState(true);
+  const [buyerNegSendSellerEmail, setBuyerNegSendSellerEmail] = useState(true);
+
+  // Registered Buyers & Consolidated Anonymous Quotation Dispatch states
+  const [registeredBuyers, setRegisteredBuyers] = useState([]);
+  const [registeredBuyersLoading, setRegisteredBuyersLoading] = useState(false);
+  const [selectedQuoteRefsForBuyers, setSelectedQuoteRefsForBuyers] = useState([]);
+  const [sendQuotesModal, setSendQuotesModal] = useState(null); // { buyers: [], quoteRefs: [] }
+  const [sendQuotesCustomMsg, setSendQuotesCustomMsg] = useState('');
+  const [sendingQuotesToBuyers, setSendingQuotesToBuyers] = useState(false);
+
+  // Hover popup state for Product-Wise "Offers Submitted" badge in /supply-offers
+  const [hoveredSubmittedPopup, setHoveredSubmittedPopup] = useState(null); // { key, quotes, productName, uom, top, left }
 
   // Fetch both sent and submitted records
   const fetchHubData = useCallback(async () => {
@@ -531,26 +547,43 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     }
   };
 
-  // Fetch buyer allocations for the current active product & RFQ
+  // Fetch buyer allocations & registered buyers for the current active product & RFQ
   const fetchAllocationsForActiveGroup = useCallback(async (rfq, prod) => {
     if (!rfq || !prod) {
       setBuyerAllocations([]);
+      setRegisteredBuyers([]);
       return;
     }
     setAllocationsLoading(true);
+    setRegisteredBuyersLoading(true);
     try {
-      const res = await fetch(`/api/buyer-allocations?rfqReference=${encodeURIComponent(rfq)}&productName=${encodeURIComponent(prod)}`);
-      const data = await res.json();
-      if (data.success && Array.isArray(data.data)) {
-        setBuyerAllocations(data.data);
+      const [allocRes, buyersRes] = await Promise.all([
+        fetch(`/api/buyer-allocations?rfqReference=${encodeURIComponent(rfq)}&productName=${encodeURIComponent(prod)}`)
+          .then(r => r.json())
+          .catch(() => ({ success: false, data: [] })),
+        fetch(`/api/commercial-evaluation/registered-buyers?rfqReference=${encodeURIComponent(rfq)}&productName=${encodeURIComponent(prod)}`)
+          .then(r => r.json())
+          .catch(() => ({ success: false, buyers: [] }))
+      ]);
+
+      if (allocRes.success && Array.isArray(allocRes.data)) {
+        setBuyerAllocations(allocRes.data);
       } else {
         setBuyerAllocations([]);
       }
+
+      if (buyersRes.success && Array.isArray(buyersRes.buyers)) {
+        setRegisteredBuyers(buyersRes.buyers);
+      } else {
+        setRegisteredBuyers([]);
+      }
     } catch (err) {
-      console.error('Error fetching allocations:', err);
+      console.error('Error fetching allocations & registered buyers:', err);
       setBuyerAllocations([]);
+      setRegisteredBuyers([]);
     } finally {
       setAllocationsLoading(false);
+      setRegisteredBuyersLoading(false);
     }
   }, []);
 
@@ -558,8 +591,53 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
   useEffect(() => {
     if (activeTab === 'evaluation' && activeEvalGroup) {
       fetchAllocationsForActiveGroup(activeEvalGroup.rfqReference, activeEvalGroup.productName);
+      setSelectedQuoteRefsForBuyers(
+        (activeEvalGroup.quotes || []).map(q => q.OfferReference).filter(Boolean)
+      );
     }
   }, [activeTab, activeEvalGroup, fetchAllocationsForActiveGroup]);
+
+  // Toggle quote selection for sending anonymized quotations to buyers
+  const toggleQuoteSelectionForBuyers = (offerRef) => {
+    if (!offerRef) return;
+    setSelectedQuoteRefsForBuyers(prev =>
+      prev.includes(offerRef) ? prev.filter(r => r !== offerRef) : [...prev, offerRef]
+    );
+  };
+
+  // Dispatch consolidated anonymized quotations email to 1 or more registered buyers
+  const handleConfirmSendQuotationsToBuyers = async () => {
+    if (!activeEvalGroup || !sendQuotesModal) return;
+    setSendingQuotesToBuyers(true);
+    setError(null);
+    setActionSuccess('');
+    try {
+      const res = await fetch('/api/buyer-allocations/send-quotations-to-buyer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rfqReference: activeEvalGroup.rfqReference,
+          productName: activeEvalGroup.productName,
+          enquiryIds: (sendQuotesModal.buyers || []).map(b => b.Id),
+          offerRefs: sendQuotesModal.quoteRefs,
+          customMessage: sendQuotesCustomMsg
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Failed to dispatch quotations email to buyer(s).');
+      }
+      setActionSuccess(data.message);
+      setSendQuotesModal(null);
+      setSendQuotesCustomMsg('');
+      await fetchAllocationsForActiveGroup(activeEvalGroup.rfqReference, activeEvalGroup.productName);
+    } catch (err) {
+      console.error('Error sending quotations to buyers:', err);
+      setError(err.message);
+    } finally {
+      setSendingQuotesToBuyers(false);
+    }
+  };
 
   // Generate or refresh buyer allocations for active product
   const handleGenerateAllocations = async (quoteOfferRef = null) => {
@@ -631,6 +709,69 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     }
   };
 
+  // Admin decision on a buyer's negotiation request (Accept for Negotiation / Decline Negotiation)
+  const handleBuyerNegotiationDecision = async (decision) => {
+    if (!buyerNegModal?.allocation) return;
+    setActionLoading(true);
+    setError(null);
+    setActionSuccess('');
+    try {
+      const res = await fetch('/api/buyer-allocations/negotiation-decision', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          allocationRef: buyerNegModal.allocation.AllocationRef,
+          decision,
+          revisedUnitPrice: buyerNegPrice,
+          adminRemarks: buyerNegRemarks,
+          sendEmail: buyerNegSendEmail,
+          sendSellerEmail: buyerNegSendSellerEmail
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Failed to update buyer negotiation status.');
+      }
+      setActionSuccess(data.message);
+      setBuyerNegModal(null);
+      await fetchHubData();
+      if (activeEvalGroup) {
+        await fetchAllocationsForActiveGroup(activeEvalGroup.rfqReference, activeEvalGroup.productName);
+      }
+    } catch (err) {
+      console.error('Error processing buyer negotiation decision:', err);
+      setError(err.message);
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  // Delete a specific buyer allocation record from Stage 7
+  const handleDeleteBuyerAllocation = async (allocationRef) => {
+    if (!allocationRef) return;
+    if (!window.confirm(`Remove buyer allocation ${allocationRef}? This will delete this buyer offer record from Stage 7.`)) {
+      return;
+    }
+    setError(null);
+    setActionSuccess('');
+    try {
+      const res = await fetch(`/api/buyer-allocations/${encodeURIComponent(allocationRef)}`, {
+        method: 'DELETE'
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Failed to delete buyer allocation.');
+      }
+      setActionSuccess(data.message || `Allocation ${allocationRef} removed.`);
+      if (activeEvalGroup) {
+        await fetchAllocationsForActiveGroup(activeEvalGroup.rfqReference, activeEvalGroup.productName);
+      }
+    } catch (err) {
+      console.error('Error deleting buyer allocation:', err);
+      setError(err.message);
+    }
+  };
+
   // Open Submit Offer page
   const handleOpenSubmitOffer = (url, fallbackRfq = '') => {
     if (url) {
@@ -645,32 +786,97 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
     }
   };
 
-  // Filter Dispatched Offers (Deduplicated so 1 vendor and 1 product shows only once)
-  const filteredSentOffers = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
-    const seen = new Set();
-    const deduped = [];
+  // Group Dispatched Offers Product-Wise (by RFQ Reference + Product Name) & attach matching submitted vendor offers
+  const productWiseSentOffers = useMemo(() => {
+    const map = new Map();
+
     for (const item of (sentOffers || [])) {
-      const key = `${item.RfqReference || ''}:::${(item.ProductName || '').toLowerCase().trim()}:::${(item.VendorName || item.VendorEmail || '').toLowerCase().trim()}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        deduped.push(item);
+      const rfqRef = (item.RfqReference || 'N/A').trim();
+      const prodName = (item.ProductName || 'Unknown Product').trim();
+      const key = `${rfqRef}:::${prodName.toLowerCase()}`;
+
+      if (!map.has(key)) {
+        map.set(key, {
+          key,
+          Id: item.Id || key,
+          RfqReference: rfqRef,
+          ProductName: prodName,
+          Category: item.Category || '',
+          Grade: item.Grade || '',
+          TotalDemand: item.TotalDemand || 0,
+          Uom: item.Uom || 'MT',
+          Destination: item.Destination || '',
+          SentAt: item.SentAt || null,
+          SubmitOfferUrl: item.SubmitOfferUrl || `/supply-offer?rfq=${encodeURIComponent(rfqRef)}&product=${encodeURIComponent(prodName)}&demand=${encodeURIComponent(item.TotalDemand || 0)}&uom=${encodeURIComponent(item.Uom || 'MT')}&dest=${encodeURIComponent(item.Destination || '')}`,
+          sentVendors: new Set(),
+          submittedQuotes: []
+        });
+      }
+
+      const group = map.get(key);
+      const vendorId = (item.VendorName || item.VendorEmail || '').trim();
+      if (vendorId) group.sentVendors.add(vendorId);
+      if (item.SentAt && (!group.SentAt || new Date(item.SentAt) > new Date(group.SentAt))) {
+        group.SentAt = item.SentAt;
+      }
+      if (!group.Category && item.Category) group.Category = item.Category;
+      if (!group.Grade && item.Grade) group.Grade = item.Grade;
+      if (!group.Destination && item.Destination) group.Destination = item.Destination;
+      if ((!group.TotalDemand || Number(group.TotalDemand) === 0) && item.TotalDemand) {
+        group.TotalDemand = item.TotalDemand;
       }
     }
 
-    return deduped.filter(item => {
-      const matchesSearch =
-        !q ||
+    // Also attach all matching submitted quotes from submittedOffers (and cover any RFQ+Product submitted even if sent list lacked it)
+    for (const sub of (submittedOffers || [])) {
+      const rfqRef = (sub.RfqReference || 'N/A').trim();
+      const prodName = (sub.ProductName || 'Unknown Product').trim();
+      const key = `${rfqRef}:::${prodName.toLowerCase()}`;
+
+      if (map.has(key)) {
+        map.get(key).submittedQuotes.push(sub);
+      }
+    }
+
+    return Array.from(map.values()).map((g) => {
+      // Sort submitted quotes by lowest unit price first for clean preview in hover popup
+      const sortedQuotes = [...g.submittedQuotes].sort(
+        (a, b) => (Number(a.OfferedUnitPrice) || 0) - (Number(b.OfferedUnitPrice) || 0)
+      );
+      const latestQuote = [...g.submittedQuotes].sort(
+        (a, b) => new Date(b.CreatedAt || 0) - new Date(a.CreatedAt || 0)
+      )[0];
+
+      return {
+        ...g,
+        sentVendorsCount: g.sentVendors.size,
+        submittedQuotes: sortedQuotes,
+        SubmittedOffersCount: sortedQuotes.length,
+        LatestTotalValue: latestQuote?.EstimatedTotalValue || null
+      };
+    });
+  }, [sentOffers, submittedOffers]);
+
+  // Filter Product-Wise Dispatched Offers by search query
+  const filteredSentOffers = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    if (!q) return productWiseSentOffers;
+
+    return productWiseSentOffers.filter(item => {
+      const matchesProductFields =
         (item.RfqReference && item.RfqReference.toLowerCase().includes(q)) ||
-        (item.VendorName && item.VendorName.toLowerCase().includes(q)) ||
-        (item.VendorEmail && item.VendorEmail.toLowerCase().includes(q)) ||
         (item.ProductName && item.ProductName.toLowerCase().includes(q)) ||
         (item.Destination && item.Destination.toLowerCase().includes(q)) ||
-        (item.Category && item.Category.toLowerCase().includes(q));
+        (item.Category && item.Category.toLowerCase().includes(q)) ||
+        (item.Grade && item.Grade.toLowerCase().includes(q));
 
-      return matchesSearch;
+      const matchesSubmittedVendor = (item.submittedQuotes || []).some(
+        sq => sq.VendorName && sq.VendorName.toLowerCase().includes(q)
+      );
+
+      return matchesProductFields || matchesSubmittedVendor;
     });
-  }, [sentOffers, searchQuery]);
+  }, [productWiseSentOffers, searchQuery]);
 
   // Filter Submitted Offers
   const filteredSubmittedOffers = useMemo(() => {
@@ -706,7 +912,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
             {!sidebarCollapsed ? (
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-8 h-8 rounded-lg bg-[#0E7C86] flex items-center justify-center text-white font-bold text-sm shadow-sm flex-shrink-0">
-                  S5
+                  A
                 </div>
                 <div className="min-w-0">
                   <span className="font-bold text-sm tracking-tight text-white block truncate">Synergy5M</span>
@@ -723,7 +929,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                 title="Expand sidebar"
                 aria-label="Expand sidebar"
               >
-                S5
+                A
                 <div className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-3 hidden lg:flex items-center z-50 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
                   <div className="bg-[#0A1E33] text-white text-xs font-semibold px-2.5 py-1.5 rounded shadow-lg border border-slate-700 whitespace-nowrap">
                     Expand Sidebar
@@ -983,7 +1189,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                 title="Admin Panel"
               >
                 <div className={`flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-3'}`}>
-                  <VenusAndMarsIcon className="w-4 h-4 text-orange-400 flex-shrink-0" />
+                  <ShieldCheck className="w-4 h-4 text-orange-400 flex-shrink-0" />
                   {!sidebarCollapsed && <span>Admin Panel</span>}
                 </div>
                 {!sidebarCollapsed && (
@@ -1053,7 +1259,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                   >
                     <Send size={15} />
                     <span>Submit Supply Offer (Sent Emails)</span>
-                    <span className="soh-tab-badge">{sentOffers.length}</span>
+                    <span className="soh-tab-badge">{productWiseSentOffers.length}</span>
                   </button>
 
                   <button
@@ -1135,13 +1341,13 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
               <div className="soh-card">
                 <div className="soh-card-header">
                   <div>
-                    <h2 className="soh-card-title">All Sent Supply Offer Emails</h2>
+                    <h2 className="soh-card-title">Product-Wise Supply Offer RFQs</h2>
                     <p className="soh-card-subtitle">
-                      List of all sent RFQ emails. Click "Open Submit Offer Page" to open the pre-filled quotation submission form.
+                      Grouped by product RFQ. Hover over Offers Submitted to preview vendor names and offered prices, or switch to Submitted Offers for full details.
                     </p>
                   </div>
                   <div className="soh-table-count">
-                    Showing <b>{filteredSentOffers.length}</b> of {sentOffers.length} sent emails
+                    Showing <b>{filteredSentOffers.length}</b> of {productWiseSentOffers.length} products
                   </div>
                 </div>
 
@@ -1172,21 +1378,46 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                     <table className="soh-table">
                       <thead>
                         <tr>
-                          <th style={{ width: '16%' }}>RFQ Reference</th>
-                          <th style={{ width: '22%' }}>To Whom Sent (Vendor)</th>
-                          <th style={{ width: '24%' }}>For Which Product & Demand</th>
-                          <th style={{ width: '16%' }}>Offers Submitted</th>
-                          <th style={{ width: '22%', textAlign: 'right' }}>Actions</th>
+                          <th style={{ width: '18%' }}>RFQ Reference</th>
+                          <th style={{ width: '36%' }}>Product & Pooled Demand</th>
+                          <th style={{ width: '22%' }}>Offers Submitted</th>
+                          <th style={{ width: '24%', textAlign: 'right' }}>Actions</th>
                         </tr>
                       </thead>
                       <tbody>
                         {filteredSentOffers.map((item) => {
                           const count = Number(item.SubmittedOffersCount) || 0;
                           const hasSubmitted = count > 0;
-                          const submitUrl = item.SubmitOfferUrl || `/supply-offer?rfq=${encodeURIComponent(item.RfqReference)}`;
+                          const rowKey = item.groupKey || `${item.RfqReference}:::${(item.ProductName || '').toLowerCase()}`;
+                          const quotes = item.submittedQuotes || [];
+                          const vendorCount = Number(item.sentVendorsCount) || 0;
+
+                          const showPopup = (e) => {
+                            if (!hasSubmitted) return;
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const popupWidth = 320;
+                            const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1024;
+                            const viewportH = typeof window !== 'undefined' ? window.innerHeight : 768;
+                            const left = Math.max(12, Math.min(rect.left, viewportW - popupWidth - 12));
+                            const openAbove = rect.bottom + 240 > viewportH && rect.top > 240;
+                            const top = openAbove ? Math.max(12, rect.top - 8) : rect.bottom + 8;
+                            setHoveredSubmittedPopup({
+                              key: rowKey,
+                              quotes,
+                              productName: item.ProductName,
+                              uom: item.Uom || 'MT',
+                              top,
+                              left,
+                              openAbove
+                            });
+                          };
+
+                          const hidePopup = () => {
+                            setHoveredSubmittedPopup((prev) => (prev && prev.key === rowKey ? null : prev));
+                          };
 
                           return (
-                            <tr key={item.Id || item.RfqReference} className="soh-row">
+                            <tr key={rowKey} className="soh-row">
                               {/* 1. RFQ Reference & Sent Date */}
                               <td>
                                 <div className="soh-ref-badge">{item.RfqReference}</div>
@@ -1204,19 +1435,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                 </div>
                               </td>
 
-                              {/* 2. To Whom The Offer Is Sent */}
-                              <td>
-                                <div className="soh-vendor-name">
-                                  <Building size={14} className="soh-inline-icon" />
-                                  <strong>{item.VendorName || 'Registered Vendor'}</strong>
-                                </div>
-                                <div className="soh-vendor-email">
-                                  <Mail size={13} className="soh-inline-icon" />
-                                  <span>{item.VendorEmail}</span>
-                                </div>
-                              </td>
-
-                              {/* 3. For Which Product */}
+                              {/* 2. Product-Wise Pooled Demand & Dispatch Summary */}
                               <td>
                                 <div className="soh-product-title">
                                   <strong>{item.ProductName}</strong>
@@ -1229,6 +1448,9 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                     Total Demand: <b>{item.TotalDemand} {item.Uom || 'MT'}</b>
                                   </span>
                                   {item.Grade && <span className="soh-grade"> • {item.Grade}</span>}
+                                  <span className="soh-grade">
+                                    {' '}• Sent to <b>{vendorCount}</b> {vendorCount === 1 ? 'Vendor' : 'Vendors'}
+                                  </span>
                                 </div>
                                 {item.Destination && (
                                   <div className="soh-dest-text">
@@ -1238,14 +1460,23 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                 )}
                               </td>
 
-                              {/* 4. How Many Users Submitted Offer */}
+                              {/* 3. Offers Submitted (with Vendor & Price Hover Popup) */}
                               <td>
                                 {hasSubmitted ? (
-                                  <div className="soh-count-badge success">
-                                    <CheckCircle2 size={14} />
-                                    <span>
-                                      <b>{count}</b> {count === 1 ? 'Offer Submitted' : 'Offers Submitted'}
-                                    </span>
+                                  <div
+                                    className="soh-offer-hover-trigger"
+                                    tabIndex={0}
+                                    onMouseEnter={showPopup}
+                                    onMouseLeave={hidePopup}
+                                    onFocus={showPopup}
+                                    onBlur={hidePopup}
+                                  >
+                                    <div className="soh-count-badge success" style={{ cursor: 'pointer' }}>
+                                      <CheckCircle2 size={14} />
+                                      <span>
+                                        <b>{count}</b> {count === 1 ? 'Offer Submitted' : 'Offers Submitted'}
+                                      </span>
+                                    </div>
                                   </div>
                                 ) : (
                                   <div className="soh-count-badge pending">
@@ -1261,10 +1492,10 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                 )}
                               </td>
 
-                              {/* 5. Actions */}
+                              {/* 4. Actions */}
                               <td style={{ textAlign: 'right' }}>
                                 <div className="soh-actions-cell">
-                                  <button
+                                  {/* <button
                                     type="button"
                                     className="soh-btn-submit-action"
                                     title="Open the exact pre-filled Supply Offer quotation form sent in email"
@@ -1272,9 +1503,21 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                   >
                                     <span>Open Submit Offer Page</span>
                                     <ExternalLink size={13} />
-                                  </button>
-
-
+                                  </button> */}
+                                  {hasSubmitted && (
+                                    <button
+                                      type="button"
+                                      className="soh-btn-secondary"
+                                      style={{ padding: '6px 10px', fontSize: '12px' }}
+                                      onClick={() => {
+                                        setSearchQuery(item.RfqReference || item.ProductName || '');
+                                        setActiveTab('submitted');
+                                      }}
+                                    >
+                                      <span>View Submitted</span>
+                                      <ArrowUpRight size={13} />
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
@@ -1282,6 +1525,39 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                         })}
                       </tbody>
                     </table>
+
+                    {hoveredSubmittedPopup && hoveredSubmittedPopup.quotes.length > 0 && (
+                      <div
+                        role="tooltip"
+                        className="soh-submitted-hover-popup"
+                        style={{
+                          top: `${hoveredSubmittedPopup.top}px`,
+                          left: `${hoveredSubmittedPopup.left}px`,
+                          transform: hoveredSubmittedPopup.openAbove ? 'translateY(-100%)' : 'none'
+                        }}
+                      >
+                        <div className="soh-hover-popup-header">
+                          <span>Submitted Offers — {hoveredSubmittedPopup.productName}</span>
+                          <span className="soh-hover-popup-count">{hoveredSubmittedPopup.quotes.length}</span>
+                        </div>
+                        <div className="soh-hover-popup-list">
+                          {hoveredSubmittedPopup.quotes.map((q, idx) => (
+                            <div key={q.Id || q.OfferReference || idx} className="soh-hover-popup-row">
+                              <div className="soh-hover-popup-vendor">
+                                <strong>{q.VendorName || 'Registered Vendor'}</strong>
+                                <span className="soh-hover-popup-meta">
+                                  {q.OfferedQuantity ? `${q.OfferedQuantity} ${q.Uom || hoveredSubmittedPopup.uom}` : 'Qty N/A'}
+                                  {q.Status ? ` • ${q.Status}` : ''}
+                                </span>
+                              </div>
+                              <div className="soh-hover-popup-price">
+                                ₹{Number(q.OfferedUnitPrice || 0).toLocaleString('en-IN')}/{q.Uom || hoveredSubmittedPopup.uom}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1512,9 +1788,9 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                             <h3 style={{ margin: 0, fontSize: '18px', fontWeight: '800', color: '#0f172a' }}>
                               {activeEvalGroup.productName}
                             </h3>
-                            <span style={{ background: '#f1f5f9', color: '#475569', fontSize: '11px', fontWeight: '700', padding: '2px 8px', borderRadius: '4px', border: '1px solid #e2e8f0' }}>
+                            {/* <span style={{ background: '#f1f5f9', color: '#475569', fontSize: '11px', fontWeight: '700', padding: '2px 8px', borderRadius: '4px', border: '1px solid #e2e8f0' }}>
                               {activeEvalGroup.rfqReference}
-                            </span>
+                            </span> */}
                             {activeEvalGroup.category && (
                               <span style={{ background: '#e0f2fe', color: '#0369a1', fontSize: '11px', fontWeight: '600', padding: '2px 8px', borderRadius: '4px' }}>
                                 {activeEvalGroup.category}
@@ -1732,8 +2008,8 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
 
                                   <th className="soh-qcc-th-yellow" style={{ width: '120px' }}>Quotation No</th>
                                   <th className="soh-qcc-th-yellow" style={{ width: '95px' }}>Date</th>
-                                  <th className="soh-qcc-th-yellow" style={{ minWidth: '120px', textAlign: 'right' }}>Basic Price</th>
-                                  <th className="soh-qcc-th-yellow" style={{ minWidth: '110px', textAlign: 'right' }}>Offered Quantity</th>
+                                  {/* <th className="soh-qcc-th-yellow" style={{ minWidth: '120px', textAlign: 'right' }}>Basic Price</th>
+                                  <th className="soh-qcc-th-yellow" style={{ minWidth: '110px', textAlign: 'right' }}>Offered Quantity</th> */}
                                   <th className="soh-qcc-th-yellow" style={{ minWidth: '120px' }}>Payment Terms</th>
                                   <th className="soh-qcc-th-yellow" style={{ minWidth: '110px' }}>Price Basis</th>
                                   <th className="soh-qcc-th-yellow" style={{ width: '90px' }}>Validity</th>
@@ -1775,12 +2051,12 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
 
                                     <td style={{ textAlign: 'center', fontWeight: '500', fontVariantNumeric: 'tabular-nums' }}>{q.quotationNo}</td>
                                     <td style={{ textAlign: 'center', color: '#475569', fontVariantNumeric: 'tabular-nums' }}>{q.quotationDate}</td>
-                                    <td style={{ textAlign: 'right', fontWeight: '700', color: '#0f172a', fontVariantNumeric: 'tabular-nums' }}>
+                                    {/* <td style={{ textAlign: 'right', fontWeight: '700', color: '#0f172a', fontVariantNumeric: 'tabular-nums' }}>
                                       ₹{q.basicPrice.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                     </td>
                                     <td style={{ textAlign: 'right', fontWeight: '600', color: '#0f172a', fontVariantNumeric: 'tabular-nums' }}>
                                       {q.qtyOffered.toLocaleString('en-IN')} {q.uom}
-                                    </td>
+                                    </td> */}
                                     <td style={{ textAlign: 'center', color: '#334155' }}>{q.paymentTerms}</td>
                                     <td style={{ textAlign: 'center', color: '#334155' }}>{q.priceBasis}</td>
                                     <td style={{ textAlign: 'center', color: '#475569' }}>{q.validity}</td>
@@ -2077,6 +2353,33 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                               <span>Counter-Offer</span>
                                             </button>
                                           )}
+
+                                          <button
+                                            type="button"
+                                            style={{
+                                              background: buyerAllocations.some(a => a.OfferReference === quote.OfferReference) ? '#ecfdf5' : '#ffffff',
+                                              border: '1px solid #0e7c86',
+                                              color: '#0e7c86',
+                                              padding: '5px 8px',
+                                              borderRadius: '6px',
+                                              fontSize: '11px',
+                                              fontWeight: '600',
+                                              cursor: 'pointer',
+                                              display: 'inline-flex',
+                                              alignItems: 'center',
+                                              justifyContent: 'center',
+                                              gap: '4px',
+                                              transition: 'background-color 140ms ease'
+                                            }}
+                                            disabled={allocationsGenerating}
+                                            onClick={() => handleGenerateAllocations(quote.OfferReference)}
+                                            title="Generate Stage 7 buyer offer from this seller quotation (keeps previous offers intact)"
+                                          >
+                                            <Send size={11} />
+                                            <span>
+                                              {buyerAllocations.some(a => a.OfferReference === quote.OfferReference) ? 'Synced to Buyers' : 'Allocate to Buyers'}
+                                            </span>
+                                          </button>
 
                                           <button
                                             type="button"
@@ -2425,6 +2728,18 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                   <button
                                     type="button"
                                     className="soh-eval-btn-pdf-compact"
+                                    style={{ borderColor: '#0e7c86', color: '#0e7c86', background: buyerAllocations.some(a => a.OfferReference === quote.OfferReference) ? '#ecfdf5' : '#ffffff' }}
+                                    disabled={allocationsGenerating}
+                                    onClick={() => handleGenerateAllocations(quote.OfferReference)}
+                                    title="Generate buyer offer from this seller quote (multi-offer supported)"
+                                  >
+                                    <Send size={12} />
+                                    <span>{buyerAllocations.some(a => a.OfferReference === quote.OfferReference) ? 'Synced' : 'To Buyers'}</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    className="soh-eval-btn-pdf-compact"
                                     onClick={() => navigate(`/supply-offer/view?offerRef=${encodeURIComponent(quote.OfferReference)}`)}
                                     title="View Official Quotation PDF"
                                   >
@@ -2437,6 +2752,218 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                           })}
                         </div>
                       </>
+                    )}
+
+                    {/* ========================================================================= */}
+                    {/* STAGE 6: REGISTERED BUYERS & ANONYMOUS QUOTATION DISPATCH                 */}
+                    {/* ========================================================================= */}
+                    {activeEvalGroup && (
+                      <div className="soh-alloc-section" style={{ marginTop: '24px' }}>
+                        <div className="soh-alloc-header">
+                          <div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              <span style={{ background: '#0f172a', color: '#ffffff', fontSize: '10.5px', fontWeight: '800', padding: '3px 8px', borderRadius: '4px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                                Registered Buyers
+                              </span>
+                              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: '800', color: '#0f172a' }}>
+                                Buyers Registered for {activeEvalGroup.productName}
+                              </h3>
+                              <span style={{ background: '#e0f2fe', color: '#0369a1', fontSize: '11px', fontWeight: '700', padding: '2px 8px', borderRadius: '12px' }}>
+                                {registeredBuyers.length} {registeredBuyers.length === 1 ? 'Buyer' : 'Buyers'} · {activeEvalGroup.quotes.length} {activeEvalGroup.quotes.length === 1 ? 'Quote' : 'Quotes'}
+                              </span>
+                            </div>
+                            <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#64748b' }}>
+                              Select received quotations below and email them to registered buyers. <b>Seller name, email, and contact details are strictly hidden</b> (shown only as Supplier Option #1, #2...) so buyers negotiate and approve 1 or more good-fit options exclusively through Synergy5M.
+                            </p>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <button
+                              type="button"
+                              disabled={registeredBuyers.length === 0 || selectedQuoteRefsForBuyers.length === 0}
+                              onClick={() => {
+                                setSendQuotesCustomMsg('');
+                                setSendQuotesModal({
+                                  buyers: registeredBuyers,
+                                  quoteRefs: selectedQuoteRefsForBuyers
+                                });
+                              }}
+                              style={{
+                                background: registeredBuyers.length === 0 || selectedQuoteRefsForBuyers.length === 0 ? '#94a3b8' : '#0e7c86',
+                                color: '#ffffff',
+                                border: 'none',
+                                borderRadius: '8px',
+                                padding: '8px 14px',
+                                fontSize: '12.5px',
+                                fontWeight: '700',
+                                cursor: registeredBuyers.length === 0 || selectedQuoteRefsForBuyers.length === 0 ? 'not-allowed' : 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px'
+                              }}
+                            >
+                              <Mail size={14} />
+                              <span>Send Selected Quotes to All Buyers ({registeredBuyers.length})</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Quote selector bar */}
+                        {activeEvalGroup.quotes.length > 0 && (
+                          <div style={{ padding: '12px 20px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: '11.5px', fontWeight: '700', color: '#475569', textTransform: 'uppercase' }}>
+                              Include Seller Quotes (Masked for Buyer):
+                            </span>
+                            {activeEvalGroup.quotes.map((q, idx) => {
+                              const checked = selectedQuoteRefsForBuyers.includes(q.OfferReference);
+                              return (
+                                <label
+                                  key={q.OfferReference || idx}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '6px',
+                                    padding: '5px 10px',
+                                    borderRadius: '6px',
+                                    fontSize: '12px',
+                                    fontWeight: '600',
+                                    cursor: 'pointer',
+                                    background: checked ? '#f0fdfa' : '#ffffff',
+                                    border: checked ? '1.5px solid #0e7c86' : '1px solid #cbd5e1',
+                                    color: checked ? '#0f766e' : '#475569'
+                                  }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleQuoteSelectionForBuyers(q.OfferReference)}
+                                  />
+                                  <span>
+                                    Option #{idx + 1}: {q.VendorName} (₹{Number(q.OfferedUnitPrice).toLocaleString('en-IN')}/{q.Uom || 'MT'})
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {registeredBuyersLoading ? (
+                          <div style={{ padding: '28px', textAlign: 'center', color: '#64748b' }}>
+                            <RefreshCw size={20} className="soh-spin" style={{ margin: '0 auto 8px auto' }} />
+                            <p style={{ margin: 0, fontSize: '13px' }}>Loading registered buyers for {activeEvalGroup.productName}...</p>
+                          </div>
+                        ) : registeredBuyers.length === 0 ? (
+                          <div style={{ padding: '28px 20px', textAlign: 'center', background: '#fafaf9', color: '#64748b', fontSize: '13px' }}>
+                            No active registered buyer enquiries found for <b>{activeEvalGroup.productName}</b>.
+                          </div>
+                        ) : (
+                          <div className="soh-alloc-table-wrapper">
+                            <table className="soh-alloc-table">
+                              <thead>
+                                <tr>
+                                  <th>Registered Buyer</th>
+                                  <th>Enquiry Requirement</th>
+                                  <th>Quotation Status &amp; Buyer Choices (1 or More)</th>
+                                  <th style={{ textAlign: 'right' }}>Send Mail to Buyer</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {registeredBuyers.map((buyer) => {
+                                  const buyerAllocs = buyer.allocations || [];
+                                  const hasSent = buyerAllocs.some(a => a.OfferEmailSentAt || a.Status !== 'Allocated');
+                                  const firstBuyerRef = buyerAllocs[0]?.AllocationRef;
+
+                                  return (
+                                    <tr key={buyer.Id}>
+                                      <td>
+                                        <div style={{ fontWeight: '700', color: '#0f172a' }}>{buyer.CompanyName}</div>
+                                        <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '2px' }}>
+                                          {buyer.ContactPerson ? `${buyer.ContactPerson} • ` : ''}
+                                          <span style={{ color: '#0e7c86' }}>{buyer.Email}</span>
+                                        </div>
+                                        {buyer.Phone && (
+                                          <div style={{ fontSize: '11px', color: '#64748b' }}>Ph: {buyer.Phone}</div>
+                                        )}
+                                      </td>
+
+                                      <td>
+                                        <div style={{ fontWeight: '800', color: '#0f172a', fontSize: '13.5px' }}>
+                                          {buyer.RequiredQuantity} {buyer.Uom || activeEvalGroup.uom}
+                                        </div>
+                                        <div style={{ fontSize: '11.5px', color: '#475569', marginTop: '2px' }}>
+                                          📍 {buyer.DeliveryLocation || 'Domestic'} ({buyer.Region || 'Domestic'})
+                                        </div>
+                                      </td>
+
+                                      <td>
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                                          {activeEvalGroup.quotes.map((q, qIdx) => {
+                                            const matched = buyerAllocs.find(
+                                              a => String(a.OfferReference || '').toLowerCase() === String(q.OfferReference || '').toLowerCase()
+                                            );
+                                            const st = matched?.Status || 'Not Sent';
+                                            const badgeBg = st === 'Accepted' ? '#dcfce7' : st === 'Negotiation Requested' ? '#ffedd5' : st === 'Negotiation Accepted' ? '#d1fae5' : st === 'Offer Sent' ? '#dbeafe' : st === 'Declined' ? '#ffe4e6' : '#f1f5f9';
+                                            const badgeColor = st === 'Accepted' ? '#166534' : st === 'Negotiation Requested' ? '#c2410c' : st === 'Negotiation Accepted' ? '#065f46' : st === 'Offer Sent' ? '#1e40af' : st === 'Declined' ? '#9f1239' : '#475569';
+                                            return (
+                                              <span
+                                                key={q.OfferReference || qIdx}
+                                                style={{
+                                                  background: badgeBg,
+                                                  color: badgeColor,
+                                                  fontSize: '11px',
+                                                  fontWeight: '700',
+                                                  padding: '3px 8px',
+                                                  borderRadius: '6px',
+                                                  border: '1px solid rgba(15, 23, 42, 0.08)'
+                                                }}
+                                              >
+                                                Opt #{matched?.OfferSequence || qIdx + 1} ({q.VendorName} · ₹{Number(q.OfferedUnitPrice).toLocaleString('en-IN')}): {st === 'Negotiation Accepted' ? 'Accepted for Neg.' : st}
+                                              </span>
+                                            );
+                                          })}
+                                        </div>
+                                      </td>
+
+                                      <td style={{ textAlign: 'right' }}>
+                                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                                          {firstBuyerRef && (
+                                            <a
+                                              href={`/buyer/offer/${encodeURIComponent(firstBuyerRef)}`}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="soh-alloc-btn-view"
+                                              title="Preview the anonymous multi-quotation comparison portal this buyer opens"
+                                            >
+                                              <ExternalLink size={12} />
+                                              <span>Buyer Portal</span>
+                                            </a>
+                                          )}
+                                          <button
+                                            type="button"
+                                            className="soh-alloc-btn-email"
+                                            disabled={selectedQuoteRefsForBuyers.length === 0 || !buyer.Email}
+                                            onClick={() => {
+                                              setSendQuotesCustomMsg('');
+                                              setSendQuotesModal({
+                                                buyers: [buyer],
+                                                quoteRefs: selectedQuoteRefsForBuyers
+                                              });
+                                            }}
+                                            title="Send selected anonymous seller quotations to this buyer so they can negotiate or approve 1+ good-fit options"
+                                          >
+                                            <Mail size={12} />
+                                            <span>{hasSent ? 'Resend Quotes Mail' : 'Send Quotes Mail'}</span>
+                                          </button>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
                     )}
 
                     {/* ========================================================================= */}
@@ -2535,17 +3062,43 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                   const isAccepted = alloc.Status === 'Accepted';
                                   const isDeclined = alloc.Status === 'Declined';
                                   const isSent = alloc.Status === 'Offer Sent';
+                                  const isNegRequested = alloc.Status === 'Negotiation Requested';
+                                  const isNegAccepted = alloc.Status === 'Negotiation Accepted';
+                                  const offerSeq = alloc.OfferSequence || 1;
 
                                   return (
                                     <tr key={alloc.AllocationRef || alloc.Id}>
-                                      {/* 1. Allocation Ref */}
+                                      {/* 1. Allocation Ref & Multi-Offer Sequence */}
                                       <td>
-                                        <div style={{ fontWeight: '700', color: '#0f172a', fontFamily: 'monospace', fontSize: '12px' }}>
-                                          {alloc.AllocationRef}
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                          <span style={{
+                                            background: offerSeq > 1 ? '#eff6ff' : '#f1f5f9',
+                                            color: offerSeq > 1 ? '#1d4ed8' : '#334155',
+                                            border: `1px solid ${offerSeq > 1 ? '#bfdbfe' : '#cbd5e1'}`,
+                                            fontSize: '10px',
+                                            fontWeight: '800',
+                                            padding: '1px 6px',
+                                            borderRadius: '4px'
+                                          }}>
+                                            Offer #{offerSeq}
+                                          </span>
+                                          <div style={{ fontWeight: '700', color: '#0f172a', fontFamily: 'monospace', fontSize: '12px' }}>
+                                            {alloc.AllocationRef}
+                                          </div>
                                         </div>
                                         <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
                                           RFQ: {alloc.RfqReference}
                                         </div>
+                                        {(alloc.VendorName || alloc.VendorNameSnapshot || alloc.OfferReference) && (
+                                          <div style={{ fontSize: '10.5px', color: '#0e7c86', fontWeight: '600', marginTop: '2px' }}>
+                                            Seller: {alloc.VendorName || alloc.VendorNameSnapshot || alloc.OfferReference}
+                                          </div>
+                                        )}
+                                        {alloc.PreviousAllocationRef && (
+                                          <div style={{ fontSize: '10.5px', color: '#1d4ed8', fontWeight: '600', marginTop: '2px' }}>
+                                            🔗 Linked to Offer #1 ({alloc.PreviousAllocationRef})
+                                          </div>
+                                        )}
                                       </td>
 
                                       {/* 2. Buyer Details (Admin View Only) */}
@@ -2598,14 +3151,19 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                         <div style={{ fontSize: '12px', fontWeight: '800', color: '#047857', marginTop: '2px' }}>
                                           Total: {alloc.Currency === 'USD' ? '$' : '₹'}{Number(alloc.TotalEstimatedValue).toLocaleString('en-IN')}
                                         </div>
+                                        {alloc.BuyerNegotiatedPrice && (
+                                          <div style={{ fontSize: '11px', color: '#c2410c', fontWeight: '700', marginTop: '3px' }}>
+                                            Buyer Target: {alloc.Currency === 'USD' ? '$' : '₹'}{Number(alloc.BuyerNegotiatedPrice).toLocaleString('en-IN')}/{alloc.Uom}
+                                          </div>
+                                        )}
                                       </td>
 
                                       {/* 6. Status & Timer */}
                                       <td>
                                         <div>
                                           <span className={`soh-alloc-badge ${statusLower}`}>
-                                            {isAccepted ? <CheckCircle2 size={11} /> : isSent ? <Mail size={11} /> : <Clock size={11} />}
-                                            <span>{alloc.Status}</span>
+                                            {isAccepted || isNegAccepted ? <CheckCircle2 size={11} /> : isNegRequested ? <MessageSquare size={11} /> : isSent ? <Mail size={11} /> : <Clock size={11} />}
+                                            <span>{isNegAccepted ? 'Accepted for Negotiation' : alloc.Status}</span>
                                           </span>
                                         </div>
                                         {alloc.OfferEmailSentAt && (
@@ -2618,22 +3176,46 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                             Valid: {new Date(alloc.OfferValidUntil).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
                                           </div>
                                         )}
+                                        {(alloc.BuyerNegotiatedTerms || alloc.BuyerRemarks) && (
+                                          <div style={{ fontSize: '10.5px', color: '#475569', marginTop: '4px', maxWidth: '210px', lineHeight: '1.35' }}>
+                                            <b>Buyer Note:</b> {alloc.BuyerNegotiatedTerms || alloc.BuyerRemarks}
+                                          </div>
+                                        )}
                                       </td>
 
                                       {/* 7. Action Buttons */}
                                       <td style={{ textAlign: 'right' }}>
-                                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', justifyContent: 'flex-end' }}>
+                                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                                           {/* View Buyer Page */}
                                           <a
                                             href={`/buyer/offer/${encodeURIComponent(alloc.AllocationRef)}`}
                                             target="_blank"
                                             rel="noopener noreferrer"
                                             className="soh-alloc-btn-view"
-                                            title="Preview the exact confidential offer page the buyer views"
+                                            title="Preview the exact confidential offer page & PDF the buyer views"
                                           >
                                             <ExternalLink size={12} />
-                                            <span>View Page</span>
+                                            <span>View Page / PDF</span>
                                           </a>
+
+                                          {/* Accept / Review Negotiation Button */}
+                                          {isNegRequested && (
+                                            <button
+                                              type="button"
+                                              className="soh-alloc-btn-negotiate"
+                                              onClick={() => {
+                                                setBuyerNegPrice(alloc.BuyerNegotiatedPrice ? String(alloc.BuyerNegotiatedPrice) : String(alloc.OfferedUnitPrice || ''));
+                                                setBuyerNegRemarks(`Accepted buyer negotiation terms for ${alloc.ProductName}. Revised offer ready for confirmation.`);
+                                                setBuyerNegSendEmail(true);
+                                                setBuyerNegSendSellerEmail(true);
+                                                setBuyerNegModal({ allocation: alloc });
+                                              }}
+                                              title="Review and Accept buyer's negotiation proposal"
+                                            >
+                                              <MessageSquare size={12} />
+                                              <span>Accept Negotiation</span>
+                                            </button>
+                                          )}
 
                                           {/* Manual Email Trigger Button */}
                                           {!isAccepted && !isDeclined && (
@@ -2652,7 +3234,7 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                               ) : (
                                                 <>
                                                   <Mail size={12} />
-                                                  <span>{isSent ? 'Resend Email' : 'Send Offer Email'}</span>
+                                                  <span>{isSent || isNegAccepted ? 'Resend Email' : 'Send Offer Email'}</span>
                                                 </>
                                               )}
                                             </button>
@@ -2663,6 +3245,27 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                                               ✓ Order Accepted
                                             </span>
                                           )}
+
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteBuyerAllocation(alloc.AllocationRef)}
+                                            title="Remove this buyer allocation record"
+                                            style={{
+                                              background: '#ffffff',
+                                              border: '1px solid #fecaca',
+                                              color: '#dc2626',
+                                              padding: '6px 8px',
+                                              borderRadius: '6px',
+                                              fontSize: '11.5px',
+                                              fontWeight: '600',
+                                              cursor: 'pointer',
+                                              display: 'inline-flex',
+                                              alignItems: 'center',
+                                              gap: '4px'
+                                            }}
+                                          >
+                                            <Trash2 size={12} />
+                                          </button>
                                         </div>
                                       </td>
                                     </tr>
@@ -3212,13 +3815,34 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                     </div>
                   </div>
 
+                  {/* Multi-offer cross-link notice */}
+                  {(() => {
+                    const current = emailConfirmModal.allocation;
+                    const linkedFirst = buyerAllocations.find(
+                      (a) =>
+                        a.EnquiryId === current.EnquiryId &&
+                        a.RfqReference === current.RfqReference &&
+                        a.AllocationRef !== current.AllocationRef &&
+                        ((a.OfferSequence || 1) < (current.OfferSequence || 1) || a.AllocationRef === current.PreviousAllocationRef)
+                    );
+                    if (!linkedFirst) return null;
+                    return (
+                      <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: '8px', padding: '12px 14px', fontSize: '12px', color: '#9a3412', marginBottom: '12px' }}>
+                        <b>🔗 Offer #{current.OfferSequence || 2} Cross-Linked to Offer #1 ({linkedFirst.AllocationRef}):</b>
+                        <div style={{ marginTop: '3px', lineHeight: '1.45' }}>
+                          Because this buyer already received Offer #1 (₹{Number(linkedFirst.OfferedUnitPrice).toLocaleString('en-IN')}/{linkedFirst.Uom}), this email will explicitly note that they have an earlier offer, compare both rates, and include a direct link back to Offer #1.
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Confidentiality Notice */}
                   <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '8px', padding: '12px 14px', fontSize: '12px', color: '#1e40af', display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
                     <ShieldCheck size={18} style={{ flexShrink: 0, marginTop: '2px', color: '#2563eb' }} />
                     <div style={{ lineHeight: '1.45' }}>
                       <b>Strict Mutual Confidentiality Guaranteed:</b>
                       <div style={{ marginTop: '2px', color: '#3b82f6' }}>
-                        The seller's company name is strictly masked as <i>"Verified Synergy5M Consortium Partner"</i>. The buyer will receive a secure email containing their factory bulk rate and a live 48-hour reservation countdown timer.
+                        The seller's company name is strictly masked as <i>"Verified Synergy5M Consortium Partner"</i>. The buyer will receive a secure email allowing them to Accept, Request Negotiation, or Decline with a 48-hour reservation countdown.
                       </div>
                     </div>
                   </div>
@@ -3245,6 +3869,206 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
                   >
                     <Mail size={14} />
                     <span>Confirm & Dispatch Offer Email</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ========================================================================= */}
+          {/* MODAL 5: REVIEW & ACCEPT BUYER NEGOTIATION REQUEST */}
+          {/* ========================================================================= */}
+          {buyerNegModal && (
+            <div className="soh-modal-overlay" onClick={() => !actionLoading && setBuyerNegModal(null)}>
+              <div className="soh-modal-card" style={{ maxWidth: '560px' }} onClick={e => e.stopPropagation()}>
+                <div className="soh-modal-header">
+                  <div className="soh-modal-title-group">
+                    <span className="soh-modal-badge" style={{ background: '#fff7ed', color: '#c2410c', borderColor: '#fed7aa' }}>
+                      Stage 7 · Buyer Negotiation
+                    </span>
+                    <h2>Review Negotiation: {buyerNegModal.allocation.BuyerCompanyName}</h2>
+                  </div>
+                  <button type="button" className="soh-modal-close" onClick={() => setBuyerNegModal(null)}>
+                    <X size={18} />
+                  </button>
+                </div>
+
+                <div className="soh-modal-body">
+                  <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: '8px', padding: '14px', marginBottom: '16px', fontSize: '12.5px', color: '#9a3412', lineHeight: '1.6' }}>
+                    <div>• <strong>Allocation Ref:</strong> {buyerNegModal.allocation.AllocationRef} (Offer #{buyerNegModal.allocation.OfferSequence || 1})</div>
+                    <div>• <strong>Current Consortium Rate:</strong> ₹{Number(buyerNegModal.allocation.OfferedUnitPrice).toLocaleString('en-IN')}/{buyerNegModal.allocation.Uom}</div>
+                    <div>• <strong>Buyer Proposed Target Rate:</strong> {buyerNegModal.allocation.BuyerNegotiatedPrice ? `₹${Number(buyerNegModal.allocation.BuyerNegotiatedPrice).toLocaleString('en-IN')}/${buyerNegModal.allocation.Uom}` : 'Terms / Delivery Revision Requested'}</div>
+                    <div>• <strong>Buyer Proposal / Remarks:</strong> {buyerNegModal.allocation.BuyerNegotiatedTerms || buyerNegModal.allocation.BuyerRemarks || 'No remarks provided'}</div>
+                  </div>
+
+                  <div style={{ marginBottom: '14px' }}>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#334155', marginBottom: '4px' }}>
+                      Approved / Revised Unit Rate (₹ / {buyerNegModal.allocation.Uom}):
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      value={buyerNegPrice}
+                      onChange={e => setBuyerNegPrice(e.target.value)}
+                      style={{ width: '100%', padding: '8px 10px', fontSize: '13px', border: '1px solid #cbd5e1', borderRadius: '6px', boxSizing: 'border-box', fontWeight: '700' }}
+                    />
+                  </div>
+
+                  <div style={{ marginBottom: '12px' }}>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#334155', marginBottom: '4px' }}>
+                      Consortium Response / Agreed Terms (Shown in Offer &amp; PDF):
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={buyerNegRemarks}
+                      onChange={e => setBuyerNegRemarks(e.target.value)}
+                      style={{ width: '100%', padding: '8px 10px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '6px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: '#334155', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={buyerNegSendEmail}
+                        onChange={e => setBuyerNegSendEmail(e.target.checked)}
+                      />
+                      <span>
+                        <strong>Email Buyer ({buyerNegModal.allocation.BuyerEmail}):</strong> Confirm &quot;Accepted for Negotiation&quot; (seller identity strictly hidden)
+                      </span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: '#334155', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={buyerNegSendSellerEmail}
+                        onChange={e => setBuyerNegSendSellerEmail(e.target.checked)}
+                      />
+                      <span>
+                        <strong>Email Seller ({buyerNegModal.allocation.VendorName || buyerNegModal.allocation.VendorNameSnapshot || 'Shortlisted Supplier'}):</strong> Forward target rate &amp; terms (buyer identity strictly hidden)
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="soh-modal-footer">
+                  <button
+                    type="button"
+                    className="soh-btn-secondary"
+                    disabled={actionLoading}
+                    onClick={() => setBuyerNegModal(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="soh-btn-secondary"
+                    style={{ borderColor: '#fda4af', color: '#be123c' }}
+                    disabled={actionLoading}
+                    onClick={() => handleBuyerNegotiationDecision('decline-negotiation')}
+                  >
+                    Decline Negotiation
+                  </button>
+                  <button
+                    type="button"
+                    className="soh-btn-primary"
+                    style={{ background: '#0e7c86', borderColor: '#0e7c86' }}
+                    disabled={actionLoading}
+                    onClick={() => handleBuyerNegotiationDecision('accept-negotiation')}
+                  >
+                    <CheckCircle2 size={14} />
+                    <span>{actionLoading ? 'Updating...' : 'Accept for Negotiation & Update Offer'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ========================================================================= */}
+          {/* MODAL 6: SEND ANONYMOUS QUOTATIONS TO REGISTERED BUYER(S) */}
+          {/* ========================================================================= */}
+          {sendQuotesModal && activeEvalGroup && (
+            <div className="soh-modal-overlay" onClick={() => !sendingQuotesToBuyers && setSendQuotesModal(null)}>
+              <div className="soh-modal-card" style={{ maxWidth: '600px' }} onClick={e => e.stopPropagation()}>
+                <div className="soh-modal-header">
+                  <div className="soh-modal-title-group">
+                    <span className="soh-modal-badge" style={{ background: '#f0fdfa', color: '#0f766e', borderColor: '#99f6e4' }}>
+                      Zero-Seller-Disclosure Email
+                    </span>
+                    <h2>
+                      Send Quotations to {sendQuotesModal.buyers.length === 1 ? sendQuotesModal.buyers[0].CompanyName : `${sendQuotesModal.buyers.length} Registered Buyers`}
+                    </h2>
+                  </div>
+                  <button type="button" className="soh-modal-close" onClick={() => setSendQuotesModal(null)}>
+                    <X size={18} />
+                  </button>
+                </div>
+
+                <div className="soh-modal-body">
+                  <div style={{ background: '#f0fdfa', border: '1px solid #99f6e4', borderRadius: '8px', padding: '12px 14px', marginBottom: '14px', fontSize: '12.5px', color: '#0f766e', lineHeight: '1.5' }}>
+                    <strong>🔒 Strict Middleman Confidentiality Guaranteed:</strong> The email &amp; portal completely hide all seller names, emails, mobile numbers, and company addresses. Buyers only see <b>Supplier Option #1</b>, <b>Supplier Option #2</b>, etc., and can <b>Approve 1 or more good-fit options</b>, <b>Negotiate</b>, or <b>Decline</b> through Synergy5M.
+                  </div>
+
+                  <div style={{ marginBottom: '12px' }}>
+                    <div style={{ fontSize: '12px', fontWeight: '700', color: '#334155', marginBottom: '6px' }}>
+                      Quotations Included ({sendQuotesModal.quoteRefs.length}):
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      {activeEvalGroup.quotes
+                        .filter(q => sendQuotesModal.quoteRefs.includes(q.OfferReference))
+                        .map((q, idx) => (
+                          <div key={q.OfferReference || idx} style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 10px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '6px', fontSize: '12px' }}>
+                            <span>
+                              <b>Supplier Option #{idx + 1}</b> (Admin sees: {q.VendorName})
+                            </span>
+                            <span style={{ fontWeight: '700', color: '#0e7c86' }}>
+                              ₹{Number(q.OfferedUnitPrice).toLocaleString('en-IN')}/{q.Uom || 'MT'} · {q.DeliveryLeadTimeDays || 'Standard'}d
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+
+                  <div style={{ marginBottom: '12px' }}>
+                    <div style={{ fontSize: '12px', fontWeight: '700', color: '#334155', marginBottom: '4px' }}>
+                      Recipient Buyers ({sendQuotesModal.buyers.length}):
+                    </div>
+                    <div style={{ fontSize: '12px', color: '#475569' }}>
+                      {sendQuotesModal.buyers.map(b => `${b.CompanyName} (${b.Email})`).join(' · ')}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#334155', marginBottom: '4px' }}>
+                      Optional Note from Synergy5M Sourcing Desk:
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={sendQuotesCustomMsg}
+                      onChange={e => setSendQuotesCustomMsg(e.target.value)}
+                      placeholder="e.g. Please review the shortlisted supplier quotations below and approve your preferred option(s) or submit a negotiation target."
+                      style={{ width: '100%', padding: '8px 10px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '6px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                </div>
+
+                <div className="soh-modal-footer">
+                  <button
+                    type="button"
+                    className="soh-btn-secondary"
+                    disabled={sendingQuotesToBuyers}
+                    onClick={() => setSendQuotesModal(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="soh-btn-primary"
+                    style={{ background: '#0e7c86', borderColor: '#0e7c86' }}
+                    disabled={sendingQuotesToBuyers}
+                    onClick={handleConfirmSendQuotationsToBuyers}
+                  >
+                    <Mail size={14} />
+                    <span>{sendingQuotesToBuyers ? 'Dispatching...' : 'Confirm & Send Quotations Email'}</span>
                   </button>
                 </div>
               </div>

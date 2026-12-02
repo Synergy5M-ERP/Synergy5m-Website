@@ -2693,6 +2693,146 @@ app.post('/api/supply-offer/submit', publicFormLimiter, async (req, res) => {
         const viewOfferUrl = `${appBaseUrl}/supply-offer/view?offerRef=${encodeURIComponent(finalOfferRef)}`;
         const salesEmail = process.env.SALES_EMAIL || process.env.SMTP_USER || "sales@synergy5m.com";
 
+        // If this submission is a seller revision against a negotiated offer, sync matching BuyerAllocations & notify buyer(s) to re-verify
+        const revisingRef = body.revisingOfferRef ? String(body.revisingOfferRef).trim() : '';
+        const targetAllocRef = body.allocRef ? String(body.allocRef).trim() : '';
+        const buyerRevisionEmails = [];
+
+        if (revisingRef || targetAllocRef) {
+          try {
+            await ensureBuyerAllocationsTable(pool);
+            const baQueryReq = pool.request();
+            let baWhere = '';
+            if (targetAllocRef) {
+              baQueryReq.input('AllocRef', sql.NVarChar(100), targetAllocRef);
+              baWhere = `AllocationRef = @AllocRef`;
+            } else {
+              baQueryReq.input('RevOfferRef', sql.NVarChar(100), revisingRef);
+              baWhere = `OfferReference = @RevOfferRef AND Status IN ('Negotiation Requested', 'Negotiation Accepted', 'Offer Sent', 'Allocated')`;
+            }
+
+            const matchingAllocRes = await baQueryReq.query(`
+              SELECT * FROM [dbo].[BuyerAllocations] WHERE ${baWhere};
+            `);
+            const matchingAllocs = matchingAllocRes.recordset || [];
+
+            if (matchingAllocs.length > 0) {
+              const otherChargesVal = Number(otherCharges) || 0;
+              const platformFeePerUnit = numericOfferedQty > 0 ? (otherChargesVal / numericOfferedQty) : 0;
+              const revisedCombinedRate = Math.round((numericUnitPrice + platformFeePerUnit) * 100) / 100;
+              const gstNum = parseFloat(String(safeGstRate || '18%').replace(/[^0-9.]/g, '')) || 18;
+
+              for (const ba of matchingAllocs) {
+                const qtyVal = parseFloat(ba.AllocatedQuantity) || parseFloat(ba.RequestedQuantity) || 0;
+                const totalBasicVal = Math.round(qtyVal * revisedCombinedRate);
+                const totalFreightVal = freightIncluded ? 0 : Math.round((Number(freightCharges) || 0) * qtyVal);
+                const totalGstVal = safeCurrency === 'INR' ? Math.round((totalBasicVal * gstNum) / 100) : 0;
+                const totalEstVal = totalBasicVal + totalFreightVal + totalGstVal;
+                const prevRate = Number(ba.OfferedUnitPrice || 0);
+                const revMsg = `Supplier submitted revised quotation at ₹${revisedCombinedRate.toLocaleString('en-IN')}/${uom || ba.Uom || 'MT'} (previous: ₹${prevRate.toLocaleString('en-IN')}). Ready for buyer verification.`;
+
+                await pool.request()
+                  .input('Id', sql.Int, ba.Id)
+                  .input('NewOfferRef', sql.NVarChar(100), finalOfferRef)
+                  .input('UnitPrice', sql.Decimal(18, 2), revisedCombinedRate)
+                  .input('Currency', sql.NVarChar(20), safeCurrency)
+                  .input('FreightInc', sql.Bit, freightIncluded ? 1 : 0)
+                  .input('FreightCharges', sql.Decimal(18, 2), Number(freightCharges) || 0)
+                  .input('GstRate', sql.NVarChar(50), safeGstRate)
+                  .input('GstAmount', sql.Decimal(18, 2), totalGstVal)
+                  .input('TotalBasic', sql.Decimal(18, 2), totalBasicVal)
+                  .input('TotalEst', sql.Decimal(18, 2), totalEstVal)
+                  .input('LeadDays', sql.Int, deliveryLeadTimeDays ? Number(deliveryLeadTimeDays) : null)
+                  .input('PayTerms', sql.NVarChar(255), paymentTerms || ba.SupplierPaymentTerms || 'Standard Terms')
+                  .input('VendorSnap', sql.NVarChar(255), vendorName || ba.VendorNameSnapshot || '')
+                  .input('RevMsg', sql.NVarChar(sql.MAX), revMsg)
+                  .query(`
+                    UPDATE [dbo].[BuyerAllocations]
+                    SET OfferReference = @NewOfferRef,
+                        OfferedUnitPrice = @UnitPrice,
+                        Currency = @Currency,
+                        FreightIncluded = @FreightInc,
+                        FreightCharges = @FreightCharges,
+                        GstRate = @GstRate,
+                        GstAmount = @GstAmount,
+                        TotalBasicAmount = @TotalBasic,
+                        TotalEstimatedValue = @TotalEst,
+                        DeliveryLeadTimeDays = @LeadDays,
+                        SupplierPaymentTerms = @PayTerms,
+                        VendorNameSnapshot = @VendorSnap,
+                        Status = 'Offer Sent',
+                        NegotiationStatus = 'Revised Offer Ready',
+                        AdminNegotiationResponse = @RevMsg,
+                        OfferEmailSentAt = GETDATE(),
+                        OfferValidUntil = DATEADD(hour, 48, GETDATE()),
+                        UpdatedAt = GETDATE()
+                    WHERE Id = @Id;
+                  `);
+
+                if (ba.BuyerEmail) {
+                  const verifyUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(ba.AllocationRef)}`;
+                  const currencySym = safeCurrency === 'USD' ? '$' : '₹';
+                  const revBuyerMail = {
+                    from: `"Synergy5M Procurement Consortium" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+                    to: ba.BuyerEmail,
+                    subject: `🔄 Revised Quotation Ready for Verification: ${ba.ProductName} (${ba.AllocationRef})`,
+                    html: `
+                      <div style="font-family: Arial, sans-serif; max-width: 650px; margin: 0 auto; border: 1px solid #cbd5e1; border-radius: 12px; overflow: hidden;">
+                        <div style="background: linear-gradient(135deg, #0e7c86 0%, #065e66 100%); padding: 22px 26px; color: #ffffff;">
+                          <h2 style="margin: 0; font-size: 20px;">🔄 Revised Supplier Quotation Ready for Your Verification</h2>
+                          <p style="margin: 4px 0 0; font-size: 13px; color: #ccfbf1;">Synergy5M Consortium • Supplier Option #${ba.OfferSequence || 1} (${ba.AllocationRef})</p>
+                        </div>
+                        <div style="padding: 24px 28px; color: #1e293b; font-size: 14px; line-height: 1.6;">
+                          <p>Dear <strong>${ba.BuyerCompanyName || ba.BuyerContactPerson || 'Partner'}</strong>,</p>
+                          <p>In response to the negotiation on <strong>${ba.ProductName}</strong>, our shortlisted supplier (<strong>Supplier Option #${ba.OfferSequence || 1}</strong>) has submitted a <strong>Revised Quotation</strong> for your verification.</p>
+                          <div style="background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; padding: 10px 14px; margin: 14px 0; font-size: 12.5px; color: #0f766e;">
+                            🔒 Seller identity and contact details remain strictly confidential with Synergy5M LLP.
+                          </div>
+                          <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; margin: 16px 0;">
+                            <ul style="margin: 0; padding-left: 18px; font-size: 13.5px;">
+                              <li><strong>Previous Rate:</strong> ${currencySym}${prevRate.toLocaleString('en-IN')}/${uom || ba.Uom || 'MT'}</li>
+                              <li><strong>New Revised Rate:</strong> <b style="color: #047857; font-size: 15px;">${currencySym}${revisedCombinedRate.toLocaleString('en-IN')}/${uom || ba.Uom || 'MT'}</b></li>
+                              <li><strong>Allocated Quantity:</strong> ${qtyVal} ${uom || ba.Uom || 'MT'}</li>
+                              <li><strong>New Landed Total (incl. GST &amp; Freight):</strong> <b style="color: #047857;">${currencySym}${totalEstVal.toLocaleString('en-IN')}</b></li>
+                              <li><strong>Lead Time &amp; Terms:</strong> ${deliveryLeadTimeDays || 'Standard'} Days • ${paymentTerms || 'Standard Terms'}</li>
+                            </ul>
+                          </div>
+                          <p>Please open your confidential portal to verify the revised pricing and <strong>Approve</strong>, <strong>Request Further Negotiation</strong>, or <strong>Decline</strong>:</p>
+                          <div style="text-align: center; margin: 24px 0;">
+                            <a href="${verifyUrl}" target="_blank" style="background: #0e7c86; color: #ffffff; padding: 13px 26px; border-radius: 8px; text-decoration: none; font-weight: bold; display: inline-block;">
+                              👉 Verify &amp; Confirm Revised Quotation
+                            </a>
+                          </div>
+                        </div>
+                      </div>
+                    `
+                  };
+                  if (salesEmail && salesEmail.toLowerCase() !== ba.BuyerEmail.toLowerCase()) {
+                    revBuyerMail.cc = salesEmail;
+                  }
+                  buyerRevisionEmails.push({ to: ba.BuyerEmail, mailOptions: revBuyerMail });
+                }
+              }
+
+              // Annotate superseded seller offer
+              if (revisingRef) {
+                await pool.request()
+                  .input('RevOfferRef', sql.NVarChar(100), revisingRef)
+                  .input('RevNote', sql.NVarChar(sql.MAX), `[REVISED BY ${finalOfferRef} ON ${new Date().toISOString().split('T')[0]}]`)
+                  .query(`
+                    UPDATE [dbo].[SupplyOfffertbl]
+                    SET Status = CASE WHEN Status = 'Under Negotiation' THEN 'Revised' ELSE Status END,
+                        CommercialRemarks = ISNULL(CommercialRemarks + CHAR(13) + CHAR(10), '') + @RevNote,
+                        UpdatedAt = GETDATE()
+                    WHERE OfferReference = @RevOfferRef;
+                  `);
+              }
+            }
+          } catch (revErr) {
+            console.error('Error syncing revised offer to buyer allocations:', revErr.message);
+          }
+        }
+
         // Asynchronously dispatch quotation emails to both Vendor and Sales
         (async () => {
           try {
@@ -2739,7 +2879,7 @@ app.post('/api/supply-offer/submit', publicFormLimiter, async (req, res) => {
               viewOfferUrl
             });
 
-            const emailTasks = [];
+            const emailTasks = [...buyerRevisionEmails];
 
             // Dispatch ONLY to Seller / Vendor with Sales in CC (not vice versa)
             if (vendorEmail) {
@@ -3597,338 +3737,445 @@ async function ensureBuyerAllocationsTable(pool) {
       [BuyerAcceptedAt] DATETIME NULL,
       [BuyerPoNumber] NVARCHAR(100) NULL,
       [BuyerPoFileUrl] NVARCHAR(MAX) NULL,
+      [VendorNameSnapshot] NVARCHAR(255) NULL,
+      [OfferSequence] INT DEFAULT 1,
+      [PreviousAllocationRef] NVARCHAR(100) NULL,
+      [BuyerNegotiatedPrice] DECIMAL(18, 2) NULL,
+      [BuyerNegotiatedTerms] NVARCHAR(MAX) NULL,
+      [BuyerNegotiatedAt] DATETIME NULL,
+      [AdminNegotiationResponse] NVARCHAR(MAX) NULL,
+      [NegotiationStatus] NVARCHAR(50) NULL,
       [CreatedAt] DATETIME DEFAULT GETDATE(),
       [UpdatedAt] DATETIME DEFAULT GETDATE()
+    );
+
+    IF COL_LENGTH('dbo.BuyerAllocations', 'VendorNameSnapshot') IS NULL
+      ALTER TABLE [dbo].[BuyerAllocations] ADD [VendorNameSnapshot] NVARCHAR(255) NULL;
+    IF COL_LENGTH('dbo.BuyerAllocations', 'OfferSequence') IS NULL
+      ALTER TABLE [dbo].[BuyerAllocations] ADD [OfferSequence] INT DEFAULT 1;
+    IF COL_LENGTH('dbo.BuyerAllocations', 'PreviousAllocationRef') IS NULL
+      ALTER TABLE [dbo].[BuyerAllocations] ADD [PreviousAllocationRef] NVARCHAR(100) NULL;
+    IF COL_LENGTH('dbo.BuyerAllocations', 'BuyerNegotiatedPrice') IS NULL
+      ALTER TABLE [dbo].[BuyerAllocations] ADD [BuyerNegotiatedPrice] DECIMAL(18, 2) NULL;
+    IF COL_LENGTH('dbo.BuyerAllocations', 'BuyerNegotiatedTerms') IS NULL
+      ALTER TABLE [dbo].[BuyerAllocations] ADD [BuyerNegotiatedTerms] NVARCHAR(MAX) NULL;
+    IF COL_LENGTH('dbo.BuyerAllocations', 'BuyerNegotiatedAt') IS NULL
+      ALTER TABLE [dbo].[BuyerAllocations] ADD [BuyerNegotiatedAt] DATETIME NULL;
+    IF COL_LENGTH('dbo.BuyerAllocations', 'AdminNegotiationResponse') IS NULL
+      ALTER TABLE [dbo].[BuyerAllocations] ADD [AdminNegotiationResponse] NVARCHAR(MAX) NULL;
+    IF COL_LENGTH('dbo.BuyerAllocations', 'NegotiationStatus') IS NULL
+      ALTER TABLE [dbo].[BuyerAllocations] ADD [NegotiationStatus] NVARCHAR(50) NULL;
+  `);
+}
+
+// Purge orphaned BuyerAllocations whose parent CollectiveEnquiries or SupplyOfffertbl row was deleted
+async function cleanupOrphanedBuyerAllocations(pool) {
+  await pool.request().query(`
+    DELETE ba
+    FROM [dbo].[BuyerAllocations] ba
+    WHERE NOT EXISTS (
+      SELECT 1 FROM [dbo].[CollectiveEnquiries] ce WHERE ce.Id = ba.EnquiryId
+    )
+    OR NOT EXISTS (
+      SELECT 1 FROM [dbo].[SupplyOfffertbl] s WHERE s.OfferReference = ba.OfferReference
     );
   `);
 }
 
-// Generate or refresh buyer allocations for an awarded quote
-app.post('/api/buyer-allocations/generate', async (req, res) => {
-  try {
-    const pool = await poolPromise;
-    if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
+// Shared upsert helper for BuyerAllocations across a single (buyer enquiry, seller quote) pair
+async function upsertBuyerAllocationForQuoteAndEnquiry({ pool, quote, enq, rfqReference, productName, totalPoolDemand }) {
+  const offeredQuantity = parseFloat(quote.OfferedQuantity) || totalPoolDemand;
+  const baseUnitPrice = parseFloat(quote.OfferedUnitPrice) || 0;
+  const gstRateStr = String(quote.GstRate || '18%');
+  const gstRateNum = parseFloat(gstRateStr.replace(/[^0-9.]/g, '')) || 18;
+  const freightIncluded = Boolean(quote.FreightIncluded);
+  const freightCharges = parseFloat(quote.FreightCharges) || 0;
+  const otherCharges = parseFloat(quote.OtherCharges) || 0;
 
-    await ensureBuyerAllocationsTable(pool);
+  // Roll Platform Fee into product unit price so buyer sees an all-inclusive rate
+  const platformFeePerUnit = offeredQuantity > 0 ? (otherCharges / offeredQuantity) : 0;
+  const combinedUnitPrice = Math.round((baseUnitPrice + platformFeePerUnit) * 100) / 100;
 
-    const { offerRef, rfqReference, productName } = req.body;
-    if (!rfqReference || !productName) {
-      return res.status(400).json({ success: false, message: 'rfqReference and productName are required.' });
-    }
+  const reqQty = parseFloat(enq.RequiredQuantity) || 0;
+  let allocatedQty = reqQty;
+  if (offeredQuantity < totalPoolDemand && totalPoolDemand > 0) {
+    allocatedQty = Math.round(((reqQty / totalPoolDemand) * offeredQuantity) * 100) / 100;
+  }
 
-    // 1. Fetch winning quote
-    let quoteQuery = `
-      SELECT TOP 1 * FROM [dbo].[SupplyOfffertbl]
-      WHERE RfqReference = @RfqRef 
-        AND LOWER(LTRIM(RTRIM(ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))
-    `;
-    if (offerRef) {
-      quoteQuery += ` AND OfferReference = @OfferRef`;
-    } else {
-      quoteQuery += ` AND (Status = 'Awarded' OR Status = 'Split Awarded' OR Status = 'Quotation Received') ORDER BY CASE WHEN Status = 'Awarded' THEN 1 WHEN Status = 'Split Awarded' THEN 2 ELSE 3 END, CreatedAt DESC`;
-    }
+  const totalBasic = Math.round(allocatedQty * combinedUnitPrice);
+  const totalFreight = freightIncluded ? 0 : Math.round(freightCharges * allocatedQty);
+  const totalGst = Math.round((totalBasic * gstRateNum) / 100);
+  const totalEstimated = totalBasic + totalFreight + totalGst;
 
-    const qReq = pool.request();
-    qReq.input('RfqRef', sql.NVarChar(100), rfqReference);
-    qReq.input('ProdName', sql.NVarChar(255), productName);
-    if (offerRef) qReq.input('OfferRef', sql.NVarChar(100), offerRef);
+  // Check existing allocations for this buyer enquiry + RFQ across ALL seller offers
+  const existingCheckReq = pool.request();
+  existingCheckReq.input('EnquiryId', sql.Int, enq.Id);
+  existingCheckReq.input('RfqReference', sql.NVarChar(100), String(rfqReference || '').trim());
+  const existingRes = await existingCheckReq.query(`
+    SELECT Id, AllocationRef, OfferReference, ISNULL(OfferSequence, 1) AS OfferSequence, PreviousAllocationRef
+    FROM [dbo].[BuyerAllocations]
+    WHERE EnquiryId = @EnquiryId AND LOWER(LTRIM(RTRIM(RfqReference))) = LOWER(LTRIM(RTRIM(@RfqReference)))
+    ORDER BY ISNULL(OfferSequence, 1) ASC, Id ASC
+  `);
+  const existingList = existingRes.recordset || [];
+  const matchingExisting = existingList.find(
+    (r) => String(r.OfferReference || '').trim().toLowerCase() === String(quote.OfferReference || '').trim().toLowerCase()
+  );
 
-    const qRes = await qReq.query(quoteQuery);
-    const quote = qRes.recordset[0];
+  const quoteSuffix = quote.Id
+    ? String(quote.Id)
+    : String(quote.OfferReference || Date.now()).replace(/[^a-zA-Z0-9]/g, '').slice(-6);
+  const baseRef = `ALLOC-${new Date().getFullYear()}-${enq.Id.toString().padStart(4, '0')}-${quoteSuffix}`;
 
-    if (!quote) {
-      return res.status(404).json({ success: false, message: 'No quotation found to generate allocations from.' });
-    }
-
-    // 2. Fetch all participating buyer enquiries for this product
-    const bReq = pool.request();
-    bReq.input('ProdName', sql.NVarChar(255), productName);
-    const bRes = await bReq.query(`
-      SELECT ce.* 
-      FROM [dbo].[CollectiveEnquiries] ce
-      WHERE LOWER(LTRIM(RTRIM(ce.ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))
-        AND (ce.Status IS NULL OR ce.Status <> 'Cancelled')
-      ORDER BY ce.Id ASC
-    `);
-
-    const enquiries = bRes.recordset || [];
-    if (enquiries.length === 0) {
-      return res.status(404).json({ success: false, message: `No buyer enquiries found for ${productName}.` });
-    }
-
-    const totalPoolDemand = enquiries.reduce((sum, e) => sum + (parseFloat(e.RequiredQuantity) || 0), 0) || 1;
-    const offeredQuantity = parseFloat(quote.OfferedQuantity) || totalPoolDemand;
-    const baseUnitPrice = parseFloat(quote.OfferedUnitPrice) || 0;
-    const gstRateStr = String(quote.GstRate || '18%');
-    const gstRateNum = parseFloat(gstRateStr.replace(/[^0-9.]/g, '')) || 18;
-    const freightIncluded = Boolean(quote.FreightIncluded);
-    const freightCharges = parseFloat(quote.FreightCharges) || 0;
-    const otherCharges = parseFloat(quote.OtherCharges) || 0;
-
-    // Roll Platform Fee into product unit price so the buyer pays full amount without seeing platform fee separated
-    const platformFeePerUnit = offeredQuantity > 0 ? (otherCharges / offeredQuantity) : 0;
-    const combinedUnitPrice = Math.round((baseUnitPrice + platformFeePerUnit) * 100) / 100;
-
-    const allocationsGenerated = [];
-
-    for (const enq of enquiries) {
-      const reqQty = parseFloat(enq.RequiredQuantity) || 0;
-      let allocatedQty = reqQty;
-      if (offeredQuantity < totalPoolDemand && totalPoolDemand > 0) {
-        allocatedQty = Math.round(((reqQty / totalPoolDemand) * offeredQuantity) * 100) / 100;
+  let allocRef = matchingExisting ? matchingExisting.AllocationRef : baseRef;
+  if (!matchingExisting) {
+    // Ensure global uniqueness of AllocationRef across the entire BuyerAllocations table
+    const collisionRes = await pool.request()
+      .input('BasePattern', sql.NVarChar(110), `${baseRef}%`)
+      .query(`SELECT AllocationRef FROM [dbo].[BuyerAllocations] WHERE AllocationRef LIKE @BasePattern`);
+    const takenRefs = new Set((collisionRes.recordset || []).map((r) => String(r.AllocationRef || '').trim().toLowerCase()));
+    if (takenRefs.has(allocRef.toLowerCase())) {
+      const offerTag = String(quote.OfferReference || '').replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase();
+      let candidate = offerTag ? `${baseRef}-${offerTag}` : `${baseRef}-${existingList.length + 1}`;
+      let counter = 2;
+      while (takenRefs.has(candidate.toLowerCase())) {
+        candidate = `${baseRef}-${counter}`;
+        counter += 1;
       }
-
-      const totalBasic = Math.round(allocatedQty * combinedUnitPrice);
-      const totalFreight = freightIncluded ? 0 : Math.round(freightCharges * allocatedQty);
-      const totalGst = Math.round((totalBasic * gstRateNum) / 100);
-      const totalEstimated = totalBasic + totalFreight + totalGst;
-
-      const allocRef = `ALLOC-${new Date().getFullYear()}-${enq.Id.toString().padStart(4, '0')}-${quote.Id || Date.now().toString().slice(-4)}`;
-
-      const insReq = pool.request();
-      insReq.input('AllocationRef', sql.NVarChar(100), allocRef);
-      insReq.input('EnquiryId', sql.Int, enq.Id);
-      insReq.input('OfferReference', sql.NVarChar(100), quote.OfferReference);
-      insReq.input('RfqReference', sql.NVarChar(100), rfqReference);
-      insReq.input('OpportunityId', sql.NVarChar(100), quote.OpportunityId || enq.ProductId || '');
-      insReq.input('ProductId', sql.NVarChar(100), enq.ProductId || '');
-      insReq.input('ProductName', sql.NVarChar(255), productName);
-      insReq.input('Category', sql.NVarChar(255), quote.Category || '');
-      insReq.input('Grade', sql.NVarChar(255), quote.Grade || '');
-      insReq.input('BuyerCompanyName', sql.NVarChar(255), enq.CompanyName || 'Valued Buyer');
-      insReq.input('BuyerContactPerson', sql.NVarChar(255), enq.ContactPerson || '');
-      insReq.input('BuyerEmail', sql.NVarChar(255), enq.Email || '');
-      insReq.input('BuyerPhone', sql.NVarChar(50), enq.Phone || '');
-      insReq.input('DeliveryLocation', sql.NVarChar(255), enq.DeliveryLocation || quote.Destination || '');
-      insReq.input('Region', sql.NVarChar(100), enq.Region || 'Domestic');
-      insReq.input('TotalPoolDemand', sql.Decimal(18, 2), totalPoolDemand);
-      insReq.input('RequestedQuantity', sql.Decimal(18, 2), reqQty);
-      insReq.input('AllocatedQuantity', sql.Decimal(18, 2), allocatedQty);
-      insReq.input('Uom', sql.NVarChar(50), quote.Uom || enq.Uom || 'MT');
-      insReq.input('OfferedUnitPrice', sql.Decimal(18, 2), combinedUnitPrice);
-      insReq.input('Currency', sql.NVarChar(20), quote.Currency || 'INR');
-      insReq.input('PriceBasis', sql.NVarChar(100), quote.PriceBasis || 'FOR Destination');
-      insReq.input('FreightIncluded', sql.Bit, freightIncluded ? 1 : 0);
-      insReq.input('FreightCharges', sql.Decimal(18, 2), freightCharges);
-      insReq.input('GstRate', sql.NVarChar(50), gstRateStr);
-      insReq.input('GstAmount', sql.Decimal(18, 2), totalGst);
-      insReq.input('OtherCharges', sql.Decimal(18, 2), 0);
-      insReq.input('TotalBasicAmount', sql.Decimal(18, 2), totalBasic);
-      insReq.input('TotalEstimatedValue', sql.Decimal(18, 2), totalEstimated);
-      insReq.input('DeliveryLeadTimeDays', sql.Int, quote.DeliveryLeadTimeDays ? Number(quote.DeliveryLeadTimeDays) : null);
-      insReq.input('ExpectedDispatchDate', sql.Date, quote.ExpectedDispatchDate ? new Date(quote.ExpectedDispatchDate) : null);
-      insReq.input('ExpectedDeliveryDate', sql.Date, quote.ExpectedDeliveryDate ? new Date(quote.ExpectedDeliveryDate) : null);
-      insReq.input('DeliverySchedule', sql.NVarChar(100), quote.DeliverySchedule || 'As per Schedule');
-      insReq.input('TransportationResponsibility', sql.NVarChar(100), quote.TransportationResponsibility || 'Supplier Scope');
-      insReq.input('SupplierPaymentTerms', sql.NVarChar(255), quote.PaymentTerms || 'Standard Terms');
-      insReq.input('AdvancePaymentPercentage', sql.Decimal(5, 2), Number(quote.AdvancePaymentPercentage) || 0);
-      insReq.input('CreditPeriodDays', sql.Int, Number(quote.CreditPeriodDays) || 0);
-
-      await insReq.query(`
-        IF EXISTS (SELECT 1 FROM [dbo].[BuyerAllocations] WHERE EnquiryId = @EnquiryId AND RfqReference = @RfqReference)
-        BEGIN
-          UPDATE [dbo].[BuyerAllocations]
-          SET OfferReference = @OfferReference,
-              AllocatedQuantity = @AllocatedQuantity,
-              OfferedUnitPrice = @OfferedUnitPrice,
-              OtherCharges = @OtherCharges,
-              GstAmount = @GstAmount,
-              TotalBasicAmount = @TotalBasicAmount,
-              TotalEstimatedValue = @TotalEstimatedValue,
-              DeliveryLeadTimeDays = @DeliveryLeadTimeDays,
-              ExpectedDispatchDate = @ExpectedDispatchDate,
-              ExpectedDeliveryDate = @ExpectedDeliveryDate,
-              SupplierPaymentTerms = @SupplierPaymentTerms,
-              AdvancePaymentPercentage = @AdvancePaymentPercentage,
-              CreditPeriodDays = @CreditPeriodDays,
-              OfferValidUntil = DATEADD(hour, 48, GETDATE()),
-              UpdatedAt = GETDATE()
-          WHERE EnquiryId = @EnquiryId AND RfqReference = @RfqReference;
-        END
-        ELSE
-        BEGIN
-          INSERT INTO [dbo].[BuyerAllocations] (
-            AllocationRef, EnquiryId, OfferReference, RfqReference, OpportunityId, ProductId,
-            ProductName, Category, Grade, BuyerCompanyName, BuyerContactPerson, BuyerEmail,
-            BuyerPhone, DeliveryLocation, Region, TotalPoolDemand, RequestedQuantity,
-            AllocatedQuantity, Uom, OfferedUnitPrice, Currency, PriceBasis, FreightIncluded,
-            FreightCharges, GstRate, GstAmount, OtherCharges, TotalBasicAmount, TotalEstimatedValue,
-            DeliveryLeadTimeDays, ExpectedDispatchDate, ExpectedDeliveryDate, DeliverySchedule,
-            TransportationResponsibility, SupplierPaymentTerms, AdvancePaymentPercentage,
-            CreditPeriodDays, OfferValidityHours, OfferValidUntil, Status, CreatedAt, UpdatedAt
-          ) VALUES (
-            @AllocationRef, @EnquiryId, @OfferReference, @RfqReference, @OpportunityId, @ProductId,
-            @ProductName, @Category, @Grade, @BuyerCompanyName, @BuyerContactPerson, @BuyerEmail,
-            @BuyerPhone, @DeliveryLocation, @Region, @TotalPoolDemand, @RequestedQuantity,
-            @AllocatedQuantity, @Uom, @OfferedUnitPrice, @Currency, @PriceBasis, @FreightIncluded,
-            @FreightCharges, @GstRate, @GstAmount, @OtherCharges, @TotalBasicAmount, @TotalEstimatedValue,
-            @DeliveryLeadTimeDays, @ExpectedDispatchDate, @ExpectedDeliveryDate, @DeliverySchedule,
-            @TransportationResponsibility, @SupplierPaymentTerms, @AdvancePaymentPercentage,
-            @CreditPeriodDays, 48, DATEADD(hour, 48, GETDATE()), 'Allocated', GETDATE(), GETDATE()
-          );
-        END
-      `);
-
-      allocationsGenerated.push({
-        allocationRef: allocRef,
-        buyerCompanyName: enq.CompanyName,
-        buyerEmail: enq.Email,
-        allocatedQuantity: allocatedQty,
-        unitPrice: combinedUnitPrice,
-        totalEstimated
-      });
+      allocRef = candidate;
     }
-
-    return res.json({
-      success: true,
-      message: `Successfully generated ${allocationsGenerated.length} buyer allocation records. Offers are in Allocated status. You can now click "Send Offer Email" for each buyer when ready.`,
-      allocations: allocationsGenerated
-    });
-  } catch (err) {
-    console.error('Error generating buyer allocations:', err);
-    return res.status(500).json({ success: false, message: `Server error generating buyer allocations: ${err.message}` });
   }
-});
 
-// Fetch allocations for admin view
-app.get('/api/buyer-allocations', async (req, res) => {
-  try {
-    const pool = await poolPromise;
-    if (!pool) return res.json({ success: true, data: [] });
+  const offerSequence = matchingExisting
+    ? matchingExisting.OfferSequence
+    : existingList.length + 1;
+  const previousAllocRef = matchingExisting
+    ? matchingExisting.PreviousAllocationRef
+    : (existingList.length > 0 ? existingList[0].AllocationRef : null);
 
-    await ensureBuyerAllocationsTable(pool);
+  const insReq = pool.request();
+  insReq.input('ExistingId', sql.Int, matchingExisting ? matchingExisting.Id : 0);
+  insReq.input('AllocationRef', sql.NVarChar(100), allocRef);
+  insReq.input('EnquiryId', sql.Int, enq.Id);
+  insReq.input('OfferReference', sql.NVarChar(100), quote.OfferReference);
+  insReq.input('RfqReference', sql.NVarChar(100), rfqReference);
+  insReq.input('OpportunityId', sql.NVarChar(100), quote.OpportunityId || enq.ProductId || '');
+  insReq.input('ProductId', sql.NVarChar(100), enq.ProductId || '');
+  insReq.input('ProductName', sql.NVarChar(255), productName);
+  insReq.input('Category', sql.NVarChar(255), quote.Category || '');
+  insReq.input('Grade', sql.NVarChar(255), quote.Grade || '');
+  insReq.input('BuyerCompanyName', sql.NVarChar(255), enq.CompanyName || 'Valued Buyer');
+  insReq.input('BuyerContactPerson', sql.NVarChar(255), enq.ContactPerson || '');
+  insReq.input('BuyerEmail', sql.NVarChar(255), enq.Email || '');
+  insReq.input('BuyerPhone', sql.NVarChar(50), enq.Phone || '');
+  insReq.input('DeliveryLocation', sql.NVarChar(255), enq.DeliveryLocation || quote.Destination || '');
+  insReq.input('Region', sql.NVarChar(100), enq.Region || 'Domestic');
+  insReq.input('TotalPoolDemand', sql.Decimal(18, 2), totalPoolDemand);
+  insReq.input('RequestedQuantity', sql.Decimal(18, 2), reqQty);
+  insReq.input('AllocatedQuantity', sql.Decimal(18, 2), allocatedQty);
+  insReq.input('Uom', sql.NVarChar(50), quote.Uom || enq.Uom || 'MT');
+  insReq.input('OfferedUnitPrice', sql.Decimal(18, 2), combinedUnitPrice);
+  insReq.input('Currency', sql.NVarChar(20), quote.Currency || 'INR');
+  insReq.input('PriceBasis', sql.NVarChar(100), quote.PriceBasis || 'FOR Destination');
+  insReq.input('FreightIncluded', sql.Bit, freightIncluded ? 1 : 0);
+  insReq.input('FreightCharges', sql.Decimal(18, 2), freightCharges);
+  insReq.input('GstRate', sql.NVarChar(50), gstRateStr);
+  insReq.input('GstAmount', sql.Decimal(18, 2), totalGst);
+  insReq.input('OtherCharges', sql.Decimal(18, 2), 0);
+  insReq.input('TotalBasicAmount', sql.Decimal(18, 2), totalBasic);
+  insReq.input('TotalEstimatedValue', sql.Decimal(18, 2), totalEstimated);
+  insReq.input('DeliveryLeadTimeDays', sql.Int, quote.DeliveryLeadTimeDays ? Number(quote.DeliveryLeadTimeDays) : null);
+  insReq.input('ExpectedDispatchDate', sql.Date, quote.ExpectedDispatchDate ? new Date(quote.ExpectedDispatchDate) : null);
+  insReq.input('ExpectedDeliveryDate', sql.Date, quote.ExpectedDeliveryDate ? new Date(quote.ExpectedDeliveryDate) : null);
+  insReq.input('DeliverySchedule', sql.NVarChar(100), quote.DeliverySchedule || 'As per Schedule');
+  insReq.input('TransportationResponsibility', sql.NVarChar(100), quote.TransportationResponsibility || 'Supplier Scope');
+  insReq.input('SupplierPaymentTerms', sql.NVarChar(255), quote.PaymentTerms || 'Standard Terms');
+  insReq.input('AdvancePaymentPercentage', sql.Decimal(5, 2), Number(quote.AdvancePaymentPercentage) || 0);
+  insReq.input('CreditPeriodDays', sql.Int, Number(quote.CreditPeriodDays) || 0);
+  insReq.input('VendorNameSnapshot', sql.NVarChar(255), quote.VendorName || '');
+  insReq.input('OfferSequence', sql.Int, offerSequence);
+  insReq.input('PreviousAllocationRef', sql.NVarChar(100), previousAllocRef);
 
-    const { rfqReference, productName } = req.query;
-    let query = `SELECT * FROM [dbo].[BuyerAllocations] WHERE 1=1`;
-    const request = pool.request();
-
-    if (rfqReference) {
-      query += ` AND RfqReference = @RfqRef`;
-      request.input('RfqRef', sql.NVarChar(100), rfqReference);
-    }
-    if (productName) {
-      query += ` AND LOWER(LTRIM(RTRIM(ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))`;
-      request.input('ProdName', sql.NVarChar(255), productName);
-    }
-
-    query += ` ORDER BY Id DESC`;
-    const result = await request.query(query);
-
-    return res.json({ success: true, data: result.recordset || [] });
-  } catch (err) {
-    console.error('Error fetching buyer allocations:', err.message);
-    return res.status(500).json({ success: false, message: 'Server error fetching buyer allocations.' });
-  }
-});
-
-// Fetch single buyer allocation for public/buyer offer view (STRICT PRIVACY: Seller info masked)
-app.get('/api/buyer-allocations/view/:ref', async (req, res) => {
-  try {
-    const pool = await poolPromise;
-    if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
-
-    await ensureBuyerAllocationsTable(pool);
-
-    const ref = req.params.ref;
-    const request = pool.request();
-    request.input('Ref', sql.NVarChar(100), ref);
-
-    const result = await request.query(`
-      SELECT 
-        Id,
-        AllocationRef,
-        EnquiryId,
-        RfqReference,
-        ProductName,
-        Category,
-        Grade,
-        BuyerCompanyName,
-        BuyerContactPerson,
-        DeliveryLocation,
-        Region,
-        TotalPoolDemand,
-        RequestedQuantity,
-        AllocatedQuantity,
-        Uom,
-        OfferedUnitPrice,
-        Currency,
-        PriceBasis,
-        FreightIncluded,
-        FreightCharges,
-        GstRate,
-        GstAmount,
-        OtherCharges,
-        TotalBasicAmount,
-        TotalEstimatedValue,
-        DeliveryLeadTimeDays,
-        ExpectedDispatchDate,
-        ExpectedDeliveryDate,
-        DeliverySchedule,
-        TransportationResponsibility,
-        SupplierPaymentTerms,
-        AdvancePaymentPercentage,
-        CreditPeriodDays,
-        OfferValidityHours,
-        OfferValidUntil,
-        Status,
-        OfferEmailSentAt,
-        BuyerAcceptedAt,
-        BuyerRemarks,
-        CreatedAt
-      FROM [dbo].[BuyerAllocations]
-      WHERE AllocationRef = @Ref OR CAST(Id AS NVARCHAR(50)) = @Ref
+  if (matchingExisting) {
+    await insReq.query(`
+      UPDATE [dbo].[BuyerAllocations]
+      SET AllocatedQuantity = @AllocatedQuantity,
+          OfferedUnitPrice = @OfferedUnitPrice,
+          OtherCharges = @OtherCharges,
+          GstAmount = @GstAmount,
+          TotalBasicAmount = @TotalBasicAmount,
+          TotalEstimatedValue = @TotalEstimatedValue,
+          DeliveryLeadTimeDays = @DeliveryLeadTimeDays,
+          ExpectedDispatchDate = @ExpectedDispatchDate,
+          ExpectedDeliveryDate = @ExpectedDeliveryDate,
+          SupplierPaymentTerms = @SupplierPaymentTerms,
+          AdvancePaymentPercentage = @AdvancePaymentPercentage,
+          CreditPeriodDays = @CreditPeriodDays,
+          VendorNameSnapshot = COALESCE(NULLIF(@VendorNameSnapshot, ''), VendorNameSnapshot),
+          OfferValidUntil = DATEADD(hour, 48, GETDATE()),
+          UpdatedAt = GETDATE()
+      WHERE Id = @ExistingId;
     `);
-
-    const record = result.recordset[0];
-    if (!record) {
-      return res.status(404).json({ success: false, message: 'Allocation offer not found or link has expired.' });
-    }
-
-    // STRICT PRIVACY: Seller name is intentionally masked
-    record.SourcingPartner = "Verified Synergy5M Consortium Partner";
-
-    return res.json({ success: true, data: record });
-  } catch (err) {
-    console.error('Error fetching buyer offer view:', err.message);
-    return res.status(500).json({ success: false, message: 'Server error loading offer details.' });
-  }
-});
-
-// Dispatch offer email to buyer ONLY when triggered from UI click (NEVER automatically)
-app.post('/api/buyer-allocations/send-email', async (req, res) => {
-  try {
-    const pool = await poolPromise;
-    if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
-
-    const { allocationRef } = req.body;
-    if (!allocationRef) {
-      return res.status(400).json({ success: false, message: 'allocationRef is required.' });
-    }
-
-    const request = pool.request();
-    request.input('Ref', sql.NVarChar(100), allocationRef);
-    const result = await request.query(`
-      SELECT * FROM [dbo].[BuyerAllocations] WHERE AllocationRef = @Ref OR CAST(Id AS NVARCHAR(50)) = @Ref
+  } else {
+    await insReq.query(`
+      INSERT INTO [dbo].[BuyerAllocations] (
+        AllocationRef, EnquiryId, OfferReference, RfqReference, OpportunityId, ProductId,
+        ProductName, Category, Grade, BuyerCompanyName, BuyerContactPerson, BuyerEmail,
+        BuyerPhone, DeliveryLocation, Region, TotalPoolDemand, RequestedQuantity,
+        AllocatedQuantity, Uom, OfferedUnitPrice, Currency, PriceBasis, FreightIncluded,
+        FreightCharges, GstRate, GstAmount, OtherCharges, TotalBasicAmount, TotalEstimatedValue,
+        DeliveryLeadTimeDays, ExpectedDispatchDate, ExpectedDeliveryDate, DeliverySchedule,
+        TransportationResponsibility, SupplierPaymentTerms, AdvancePaymentPercentage,
+        CreditPeriodDays, OfferValidityHours, OfferValidUntil, Status,
+        VendorNameSnapshot, OfferSequence, PreviousAllocationRef, CreatedAt, UpdatedAt
+      ) VALUES (
+        @AllocationRef, @EnquiryId, @OfferReference, @RfqReference, @OpportunityId, @ProductId,
+        @ProductName, @Category, @Grade, @BuyerCompanyName, @BuyerContactPerson, @BuyerEmail,
+        @BuyerPhone, @DeliveryLocation, @Region, @TotalPoolDemand, @RequestedQuantity,
+        @AllocatedQuantity, @Uom, @OfferedUnitPrice, @Currency, @PriceBasis, @FreightIncluded,
+        @FreightCharges, @GstRate, @GstAmount, @OtherCharges, @TotalBasicAmount, @TotalEstimatedValue,
+        @DeliveryLeadTimeDays, @ExpectedDispatchDate, @ExpectedDeliveryDate, @DeliverySchedule,
+        @TransportationResponsibility, @SupplierPaymentTerms, @AdvancePaymentPercentage,
+        @CreditPeriodDays, 48, DATEADD(hour, 48, GETDATE()), 'Allocated',
+        @VendorNameSnapshot, @OfferSequence, @PreviousAllocationRef, GETDATE(), GETDATE()
+      );
     `);
+  }
 
-    const alloc = result.recordset[0];
-    if (!alloc) {
-      return res.status(404).json({ success: false, message: 'Allocation record not found.' });
-    }
+  return {
+    allocationRef: allocRef,
+    offerSequence,
+    previousAllocationRef: previousAllocRef,
+    offerReference: quote.OfferReference,
+    buyerCompanyName: enq.CompanyName,
+    buyerEmail: enq.Email,
+    allocatedQuantity: allocatedQty,
+    unitPrice: combinedUnitPrice,
+    totalEstimated
+  };
+}
 
-    if (!alloc.BuyerEmail) {
-      return res.status(400).json({ success: false, message: 'Buyer email address is missing for this allocation.' });
-    }
+// Strict zero-seller-disclosure consolidated email when Admin sends 1 or more received quotations to a registered buyer
+function buildConsolidatedBuyerQuotesEmailHtml({ buyer, productName, rfqReference, options = [], appBaseUrl = 'https://synergy5m.com', customMessage = '' }) {
+  const primaryRef = options[0]?.AllocationRef || '';
+  const portalUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(primaryRef)}`;
 
-    const appBaseUrl = 'https://synergy5m.com';
-    const viewOfferUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(alloc.AllocationRef)}`;
-    const salesEmail = process.env.SALES_EMAIL || process.env.SMTP_USER || "sales@synergy5m.com";
+  const rowsHtml = options.map((opt, idx) => {
+    const seq = opt.OfferSequence || idx + 1;
+    const rate = opt.Currency === 'USD'
+      ? `$${opt.OfferedUnitPrice}`
+      : `₹${Number(opt.OfferedUnitPrice).toLocaleString('en-IN')}`;
+    const total = opt.Currency === 'USD'
+      ? `$${opt.TotalEstimatedValue}`
+      : `₹${Number(opt.TotalEstimatedValue).toLocaleString('en-IN')}`;
+    const optionUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(opt.AllocationRef)}`;
 
-    const unitPriceDisplay = alloc.Currency === 'USD' ? `$${alloc.OfferedUnitPrice}` : `₹${Number(alloc.OfferedUnitPrice).toLocaleString('en-IN')}`;
-    const totalEstDisplay = alloc.Currency === 'USD' ? `$${alloc.TotalEstimatedValue}` : `₹${Number(alloc.TotalEstimatedValue).toLocaleString('en-IN')}`;
+    return `
+      <tr style="border-bottom: 1px solid #e2e8f0; background-color: ${idx % 2 === 0 ? '#ffffff' : '#f8fafc'};">
+        <td style="padding: 12px 10px; font-size: 13px; color: #0f172a;">
+          <strong style="color: #0e7c86;">Supplier Option #${seq}</strong>
+          <div style="font-size: 11px; color: #64748b; font-family: monospace;">${opt.AllocationRef}</div>
+        </td>
+        <td style="padding: 12px 10px; font-size: 13.5px; font-weight: 800; color: #0f172a;">
+          ${rate} / ${opt.Uom || 'MT'}
+          <div style="font-size: 11px; font-weight: 500; color: #64748b;">
+            ${opt.FreightIncluded ? 'Freight Included' : `+₹${opt.FreightCharges || 0} Freight`} · +${opt.GstRate || '18%'} GST
+          </div>
+        </td>
+        <td style="padding: 12px 10px; font-size: 13px; font-weight: 700; color: #047857;">
+          ${total}
+          <div style="font-size: 11px; font-weight: 500; color: #64748b;">For ${opt.AllocatedQuantity} ${opt.Uom || 'MT'}</div>
+        </td>
+        <td style="padding: 12px 10px; font-size: 12px; color: #334155;">
+          ${opt.DeliveryLeadTimeDays ? `${opt.DeliveryLeadTimeDays} Days` : 'Standard'}
+          <div style="font-size: 11px; color: #64748b;">${opt.SupplierPaymentTerms || 'Standard Terms'}</div>
+        </td>
+        <td style="padding: 12px 10px; text-align: right;">
+          <a href="${optionUrl}" target="_blank" style="display: inline-block; background-color: #0e7c86; color: #ffffff; padding: 7px 12px; font-size: 11.5px; font-weight: 700; text-decoration: none; border-radius: 6px;">
+            Review / Select
+          </a>
+        </td>
+      </tr>
+    `;
+  }).join('');
 
-    // STRICT ANONYMITY: Seller details are completely masked
-    const emailHtml = `
+  return `
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>Quotations Received for Your Enquiry: ${productName}</title>
+    </head>
+    <body style="margin: 0; padding: 0; background-color: #f8fafc; font-family: 'Inter', Helvetica, Arial, sans-serif; color: #334155;">
+      <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #f8fafc; padding: 28px 0;">
+        <tr>
+          <td align="center">
+            <table width="680" border="0" cellspacing="0" cellpadding="0" style="background-color: #ffffff; border-radius: 14px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 18px rgba(15, 23, 42, 0.06);">
+              <tr>
+                <td style="background: linear-gradient(135deg, #0e7c86 0%, #065e66 100%); padding: 22px 28px;">
+                  <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                    <tr>
+                      <td width="48">
+                        <div style="width: 44px; height: 44px; background: #ffffff; border-radius: 8px; text-align: center; line-height: 44px; font-weight: 800; color: #0e7c86; font-size: 17px;">S5</div>
+                      </td>
+                      <td style="padding-left: 12px;">
+                        <h1 style="color: #ffffff; margin: 0; font-size: 19px; font-weight: 700;">Synergy5M Procurement Consortium</h1>
+                        <p style="color: #ccfbf1; margin: 2px 0 0; font-size: 12px;">Mediated Supplier Quotations • RFQ: ${rfqReference}</p>
+                      </td>
+                    </tr>
+                  </table>
+                </td>
+              </tr>
+
+              <tr>
+                <td style="padding: 28px 32px;">
+                  <div style="display: inline-block; background-color: #ecfdf5; color: #047857; font-size: 11px; font-weight: 800; padding: 4px 10px; border-radius: 6px; text-transform: uppercase; margin-bottom: 12px;">
+                    📋 ${options.length} Verified Supplier ${options.length === 1 ? 'Quotation' : 'Quotations'} Received
+                  </div>
+
+                  <h2 style="color: #0f172a; font-size: 20px; margin: 0 0 12px 0; font-weight: 700;">
+                    Dear ${buyer.CompanyName || buyer.ContactPerson || 'Valued Partner'},
+                  </h2>
+
+                  <p style="font-size: 14px; line-height: 1.6; color: #475569; margin: 0 0 14px 0;">
+                    We have received <strong>${options.length} ${options.length === 1 ? 'quotation' : 'quotations'}</strong> against your enquiry for <strong>${productName}</strong> (${buyer.RequiredQuantity} ${buyer.Uom || 'MT'} · Delivery: ${buyer.DeliveryLocation || 'Registered Plant'}).
+                  </p>
+
+                  <p style="font-size: 14px; line-height: 1.6; color: #475569; margin: 0 0 18px 0;">
+                    Please review the supplier options below and select your <strong>good-fit quotation(s)</strong>. You can <strong>Approve (Award) one or more quotations</strong>, <strong>Request Negotiation</strong> on pricing/terms, or <strong>Decline</strong> any option directly from your portal.
+                  </p>
+
+                  ${customMessage ? `
+                    <div style="background-color: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; padding: 12px 14px; margin-bottom: 18px; font-size: 13px; color: #9a3412;">
+                      <strong>Sourcing Desk Note:</strong> ${customMessage}
+                    </div>
+                  ` : ''}
+
+                  <div style="background-color: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; padding: 11px 14px; margin-bottom: 20px; font-size: 12.5px; color: #0f766e;">
+                    🔒 <strong>Confidential Facilitated Trade:</strong> Supplier identities and contact details remain strictly confidential with Synergy5M LLP. All negotiations, approvals, and fulfillment are coordinated solely through Synergy5M.
+                  </div>
+
+                  <table width="100%" border="0" cellspacing="0" cellpadding="0" style="border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; margin-bottom: 24px; border-collapse: collapse;">
+                    <thead>
+                      <tr style="background-color: #f1f5f9;">
+                        <th align="left" style="padding: 10px; font-size: 11.5px; color: #475569; text-transform: uppercase;">Supplier Option</th>
+                        <th align="left" style="padding: 10px; font-size: 11.5px; color: #475569; text-transform: uppercase;">Unit Rate</th>
+                        <th align="left" style="padding: 10px; font-size: 11.5px; color: #475569; text-transform: uppercase;">Landed Total</th>
+                        <th align="left" style="padding: 10px; font-size: 11.5px; color: #475569; text-transform: uppercase;">Delivery &amp; Terms</th>
+                        <th align="right" style="padding: 10px; font-size: 11.5px; color: #475569; text-transform: uppercase;">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${rowsHtml}
+                    </tbody>
+                  </table>
+
+                  <table width="100%" border="0" cellspacing="0" cellpadding="0" style="text-align: center; margin-bottom: 20px;">
+                    <tr>
+                      <td>
+                        <a href="${portalUrl}" target="_blank" style="background: linear-gradient(135deg, #0e7c86 0%, #065e66 100%); color: #ffffff; padding: 14px 28px; font-size: 14.5px; font-weight: 700; text-decoration: none; border-radius: 8px; display: inline-block; box-shadow: 0 4px 12px rgba(14, 124, 134, 0.3);">
+                          👉 Compare All Options &amp; Approve Good-Fit Seller(s)
+                        </a>
+                      </td>
+                    </tr>
+                  </table>
+
+                  <p style="font-size: 12px; color: #94a3b8; text-align: center; margin: 0;">
+                    Need assistance negotiating terms? Use the Request Negotiation button inside the portal or write to <a href="mailto:sales@synergy5m.com" style="color: #0e7c86;">sales@synergy5m.com</a>.
+                  </p>
+                </td>
+              </tr>
+
+              <tr>
+                <td style="background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 16px 28px; text-align: center; font-size: 12px; color: #64748b;">
+                  Synergy5M LLP • Pune, Maharashtra, India • <a href="https://synergy5m.com/" style="color: #0e7c86; text-decoration: none;">https://synergy5m.com/</a>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+    </body>
+    </html>
+  `;
+}
+
+// Helper to build a clean buyer offer email with optional multi-offer cross-link & negotiation acceptance notice
+function buildBuyerOfferEmailHtml({ alloc, firstOffer = null, offerNumber = 1, appBaseUrl = 'https://synergy5m.com', isRevisedNegotiation = false }) {
+  const viewOfferUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(alloc.AllocationRef)}`;
+  const unitPriceDisplay = alloc.Currency === 'USD' ? `$${alloc.OfferedUnitPrice}` : `₹${Number(alloc.OfferedUnitPrice).toLocaleString('en-IN')}`;
+  const totalEstDisplay = alloc.Currency === 'USD' ? `$${alloc.TotalEstimatedValue}` : `₹${Number(alloc.TotalEstimatedValue).toLocaleString('en-IN')}`;
+
+  let linkedOfferBlockHtml = '';
+  if (firstOffer && firstOffer.AllocationRef) {
+    const firstOfferUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(firstOffer.AllocationRef)}`;
+    const firstPriceDisplay = firstOffer.Currency === 'USD'
+      ? `$${firstOffer.OfferedUnitPrice}`
+      : `₹${Number(firstOffer.OfferedUnitPrice).toLocaleString('en-IN')}`;
+    const firstTotalDisplay = firstOffer.Currency === 'USD'
+      ? `$${firstOffer.TotalEstimatedValue}`
+      : `₹${Number(firstOffer.TotalEstimatedValue).toLocaleString('en-IN')}`;
+
+    linkedOfferBlockHtml = `
+      <div style="background-color: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 16px; margin-bottom: 22px;">
+        <div style="font-size: 12px; font-weight: 800; color: #1d4ed8; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 6px;">
+          🔗 Additional Supply Option Found (Offer #${offerNumber} · Linked to Offer #1)
+        </div>
+        <p style="font-size: 13.5px; color: #1e3a8a; line-height: 1.55; margin: 0 0 12px 0;">
+          You already received an earlier consortium offer (<strong>#${firstOffer.AllocationRef}</strong> at <strong>${firstPriceDisplay}/${firstOffer.Uom || alloc.Uom}</strong>) for <strong>${alloc.ProductName}</strong>. However, we have secured <strong>another supply option (Offer #${offerNumber})</strong> for your review so you can compare and choose the best fit—or Accept, Decline, or Request Negotiation on this offer below:
+        </p>
+        <table width="100%" border="0" cellspacing="0" cellpadding="6" style="background-color: #ffffff; border: 1px solid #dbeafe; border-radius: 8px; font-size: 12.5px; margin-bottom: 12px;">
+          <tr style="background-color: #f8fafc;">
+            <th align="left" style="color: #475569; font-weight: 700;">Offer Reference</th>
+            <th align="left" style="color: #475569; font-weight: 700;">Unit Rate</th>
+            <th align="left" style="color: #475569; font-weight: 700;">Landed Total</th>
+            <th align="left" style="color: #475569; font-weight: 700;">Lead Time</th>
+          </tr>
+          <tr>
+            <td style="color: #1e293b;"><strong>Offer #1:</strong> ${firstOffer.AllocationRef}</td>
+            <td style="color: #0f172a; font-weight: 700;">${firstPriceDisplay}/${firstOffer.Uom || alloc.Uom}</td>
+            <td style="color: #334155;">${firstTotalDisplay}</td>
+            <td style="color: #475569;">${firstOffer.DeliveryLeadTimeDays ? `${firstOffer.DeliveryLeadTimeDays} Days` : 'Standard'}</td>
+          </tr>
+          <tr style="background-color: #f0fdfa;">
+            <td style="color: #0e7c86;"><strong>Offer #${offerNumber} (New):</strong> ${alloc.AllocationRef}</td>
+            <td style="color: #0e7c86; font-weight: 800;">${unitPriceDisplay}/${alloc.Uom}</td>
+            <td style="color: #047857; font-weight: 700;">${totalEstDisplay}</td>
+            <td style="color: #0f172a;">${alloc.DeliveryLeadTimeDays ? `${alloc.DeliveryLeadTimeDays} Days` : 'Standard'}</td>
+          </tr>
+        </table>
+        <div style="text-align: left;">
+          <a href="${firstOfferUrl}" target="_blank" style="display: inline-block; background-color: #ffffff; border: 1px solid #2563eb; color: #1d4ed8; padding: 8px 14px; font-size: 12.5px; font-weight: 700; text-decoration: none; border-radius: 6px;">
+            🔗 Revisit Your 1st Offer (#${firstOffer.AllocationRef})
+          </a>
+        </div>
+      </div>
+    `;
+  }
+
+  let negotiationBannerHtml = '';
+  if (isRevisedNegotiation || alloc.Status === 'Negotiation Accepted') {
+    negotiationBannerHtml = `
+      <div style="background-color: #f0fdf4; border: 1px solid #86efac; border-radius: 10px; padding: 14px 16px; margin-bottom: 20px;">
+        <div style="font-size: 12px; font-weight: 800; color: #166534; text-transform: uppercase; margin-bottom: 4px;">
+          ✅ Accepted for Negotiation — Forwarded Confidentially to Supplier
+        </div>
+        <p style="font-size: 13px; color: #15803d; margin: 0; line-height: 1.5;">
+          Your negotiation request has been approved by the Synergy5M Consortium sourcing desk and confidentially communicated to the supplier (your company name, email, and contact details remain strictly undisclosed).
+          ${alloc.AdminNegotiationResponse ? `<br/><strong>Consortium Response:</strong> ${alloc.AdminNegotiationResponse}` : ''}
+        </p>
+      </div>
+    `;
+  }
+
+  const badgeLabel = firstOffer
+    ? `✨ Additional Consortium Option (Offer #${offerNumber})`
+    : isRevisedNegotiation || alloc.Status === 'Negotiation Accepted'
+      ? '🤝 Revised Negotiated Offer'
+      : '🎉 Bulk Discount Secured';
+
+  return `
       <!DOCTYPE html>
       <html>
       <head>
@@ -3953,7 +4200,7 @@ app.post('/api/buyer-allocations/send-email', async (req, res) => {
                         </td>
                         <td style="vertical-align: middle; padding-left: 14px;">
                           <h1 style="color: #ffffff; margin: 0; font-size: 20px; font-weight: 700;">Synergy5M Consortium</h1>
-                          <p style="color: #ccfbf1; margin: 2px 0 0 0; font-size: 12.5px;">B2B Collective Procurement & Sourcing</p>
+                          <p style="color: #ccfbf1; margin: 2px 0 0 0; font-size: 12.5px;">B2B Collective Procurement &amp; Sourcing • Ref: ${alloc.AllocationRef}</p>
                         </td>
                       </tr>
                     </table>
@@ -3964,19 +4211,22 @@ app.post('/api/buyer-allocations/send-email', async (req, res) => {
                 <tr>
                   <td style="padding: 30px 40px;">
                     <div style="display: inline-block; background-color: #ecfdf5; color: #047857; font-size: 11px; font-weight: 800; padding: 4px 10px; border-radius: 6px; text-transform: uppercase; margin-bottom: 12px;">
-                      🎉 Bulk Discount Secured
+                      ${badgeLabel}
                     </div>
                     
                     <h2 style="color: #0f172a; font-size: 20px; margin: 0 0 14px 0; font-weight: 700;">
                       Great News, ${alloc.BuyerCompanyName || alloc.BuyerContactPerson || 'Partner'}!
                     </h2>
 
+                    ${negotiationBannerHtml}
+                    ${linkedOfferBlockHtml}
+
                     <p style="font-size: 14.5px; line-height: 1.6; color: #475569; margin: 0 0 20px 0;">
                       Your purchase requirement for <strong>${alloc.ProductName}</strong> was aggregated with compatible industrial buyers in the Synergy5M Consortium pool (${alloc.TotalPoolDemand} ${alloc.Uom} total pooled demand).
                     </p>
 
                     <p style="font-size: 14.5px; line-height: 1.6; color: #475569; margin: 0 0 24px 0;">
-                      We have secured an exclusive, audited factory bulk rate. Your allocated quota and pricing breakdown are ready for review:
+                      We have secured an exclusive, audited factory bulk rate. Your allocated quota and pricing breakdown are ready for review (you can <strong>Accept</strong>, <strong>Request Negotiation</strong>, or <strong>Decline</strong> directly on the offer page &amp; PDF):
                     </p>
 
                     <!-- Commercial Summary Card -->
@@ -4027,7 +4277,7 @@ app.post('/api/buyer-allocations/send-email', async (req, res) => {
 
                     <!-- Validity Alert -->
                     <div style="background-color: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; padding: 12px 16px; margin-bottom: 26px; font-size: 13px; color: #9a3412;">
-                      ⏳ <strong>Validity Notice:</strong> This pooled bulk quotation rate is reserved for your account for <strong>48 Hours</strong>. Please review and confirm your allocation to secure your shipment lot.
+                      ⏳ <strong>Validity Notice:</strong> This pooled bulk quotation rate is reserved for your account for <strong>48 Hours</strong>. Please review to <strong>Accept</strong>, <strong>Submit Negotiation</strong>, or <strong>Decline</strong>.
                     </div>
 
                     <!-- CTA Button -->
@@ -4035,7 +4285,7 @@ app.post('/api/buyer-allocations/send-email', async (req, res) => {
                       <tr>
                         <td>
                           <a href="${viewOfferUrl}" target="_blank" style="background: linear-gradient(135deg, #0e7c86 0%, #065e66 100%); color: #ffffff; padding: 14px 32px; font-size: 14.5px; font-weight: 700; text-decoration: none; border-radius: 8px; display: inline-block; box-shadow: 0 4px 14px rgba(14, 124, 134, 0.35);">
-                            👉 Review & Accept Allocation Offer
+                            👉 Review Offer (Accept / Negotiate / Decline)
                           </a>
                         </td>
                       </tr>
@@ -4059,12 +4309,596 @@ app.post('/api/buyer-allocations/send-email', async (req, res) => {
         </table>
       </body>
       </html>
+  `;
+}
+
+// Generate or refresh buyer allocations for an awarded or selected quote (supports multiple seller offers per buyer/RFQ)
+app.post('/api/buyer-allocations/generate', async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
+
+    await ensureBuyerAllocationsTable(pool);
+    await cleanupOrphanedBuyerAllocations(pool);
+
+    const { offerRef, rfqReference, productName } = req.body;
+    if (!rfqReference || !productName) {
+      return res.status(400).json({ success: false, message: 'rfqReference and productName are required.' });
+    }
+
+    // 1. Fetch target quote (specific offerRef when supplied, otherwise awarded/split/latest)
+    let quoteQuery = `
+      SELECT TOP 1 * FROM [dbo].[SupplyOfffertbl]
+      WHERE RfqReference = @RfqRef 
+        AND LOWER(LTRIM(RTRIM(ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))
     `;
+    if (offerRef) {
+      quoteQuery += ` AND OfferReference = @OfferRef`;
+    } else {
+      quoteQuery += ` AND (Status = 'Awarded' OR Status = 'Split Awarded' OR Status = 'Quotation Received' OR Status = 'Under Negotiation') ORDER BY CASE WHEN Status = 'Awarded' THEN 1 WHEN Status = 'Split Awarded' THEN 2 WHEN Status = 'Under Negotiation' THEN 3 ELSE 4 END, CreatedAt DESC`;
+    }
+
+    const qReq = pool.request();
+    qReq.input('RfqRef', sql.NVarChar(100), rfqReference);
+    qReq.input('ProdName', sql.NVarChar(255), productName);
+    if (offerRef) qReq.input('OfferRef', sql.NVarChar(100), offerRef);
+
+    const qRes = await qReq.query(quoteQuery);
+    const quote = qRes.recordset[0];
+
+    if (!quote) {
+      return res.status(404).json({ success: false, message: 'No quotation found to generate allocations from.' });
+    }
+
+    // 2. Fetch all participating buyer enquiries for this product
+    const bReq = pool.request();
+    bReq.input('ProdName', sql.NVarChar(255), productName);
+    const bRes = await bReq.query(`
+      SELECT ce.* 
+      FROM [dbo].[CollectiveEnquiries] ce
+      WHERE LOWER(LTRIM(RTRIM(ce.ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))
+        AND (ce.Status IS NULL OR ce.Status <> 'Cancelled')
+      ORDER BY ce.Id ASC
+    `);
+
+    const enquiries = bRes.recordset || [];
+    if (enquiries.length === 0) {
+      return res.status(404).json({ success: false, message: `No buyer enquiries found for ${productName}.` });
+    }
+
+    const totalPoolDemand = enquiries.reduce((sum, e) => sum + (parseFloat(e.RequiredQuantity) || 0), 0) || 1;
+    const allocationsGenerated = [];
+
+    for (const enq of enquiries) {
+      const allocResult = await upsertBuyerAllocationForQuoteAndEnquiry({
+        pool,
+        quote,
+        enq,
+        rfqReference,
+        productName,
+        totalPoolDemand
+      });
+      allocationsGenerated.push(allocResult);
+    }
+
+    const linkedCount = allocationsGenerated.filter((a) => a.offerSequence > 1).length;
+    return res.json({
+      success: true,
+      message: linkedCount > 0
+        ? `Generated ${allocationsGenerated.length} buyer allocation records for Offer #${allocationsGenerated[0].offerSequence} (linked to earlier Offer #1). Click "Send Offer Email" to dispatch with the 1st offer reference link.`
+        : `Successfully generated ${allocationsGenerated.length} buyer allocation records. Offers are in Allocated status. You can now click "Send Offer Email" for each buyer when ready.`,
+      allocations: allocationsGenerated
+    });
+  } catch (err) {
+    console.error('Error generating buyer allocations:', err);
+    return res.status(500).json({ success: false, message: `Server error generating buyer allocations: ${err.message}` });
+  }
+});
+
+// Fetch allocations for admin view (strictly excludes orphaned or cancelled parent enquiries / deleted seller quotes)
+app.get('/api/buyer-allocations', async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.json({ success: true, data: [] });
+
+    await ensureBuyerAllocationsTable(pool);
+    await cleanupOrphanedBuyerAllocations(pool);
+
+    const { rfqReference, productName } = req.query;
+    let query = `
+      SELECT ba.*,
+             COALESCE(NULLIF(ba.VendorNameSnapshot, ''), s.VendorName, '') AS VendorName
+      FROM [dbo].[BuyerAllocations] ba
+      INNER JOIN [dbo].[SupplyOfffertbl] s ON s.OfferReference = ba.OfferReference
+      INNER JOIN [dbo].[CollectiveEnquiries] ce ON ce.Id = ba.EnquiryId AND (ce.Status IS NULL OR ce.Status <> 'Cancelled')
+      WHERE 1=1
+    `;
+    const request = pool.request();
+
+    if (rfqReference) {
+      query += ` AND ba.RfqReference = @RfqRef`;
+      request.input('RfqRef', sql.NVarChar(100), rfqReference);
+    }
+    if (productName) {
+      query += ` AND LOWER(LTRIM(RTRIM(ba.ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))`;
+      request.input('ProdName', sql.NVarChar(255), productName);
+    }
+
+    query += ` ORDER BY ba.BuyerCompanyName ASC, ISNULL(ba.OfferSequence, 1) ASC, ba.Id DESC`;
+    const result = await request.query(query);
+
+    return res.json({ success: true, data: result.recordset || [] });
+  } catch (err) {
+    console.error('Error fetching buyer allocations:', err.message);
+    return res.status(500).json({ success: false, message: 'Server error fetching buyer allocations.' });
+  }
+});
+
+// Delete a specific buyer allocation record manually from Stage 7
+app.delete('/api/buyer-allocations/:ref', async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
+
+    await ensureBuyerAllocationsTable(pool);
+    const ref = req.params.ref;
+    if (!ref) {
+      return res.status(400).json({ success: false, message: 'Allocation reference is required.' });
+    }
+
+    const delReq = pool.request();
+    delReq.input('Ref', sql.NVarChar(100), ref);
+    const delRes = await delReq.query(`
+      DELETE FROM [dbo].[BuyerAllocations]
+      WHERE AllocationRef = @Ref OR CAST(Id AS NVARCHAR(50)) = @Ref;
+    `);
+
+    return res.json({
+      success: true,
+      deletedCount: delRes.rowsAffected?.[0] || 0,
+      message: `Allocation ${ref} removed.`
+    });
+  } catch (err) {
+    console.error('Error deleting buyer allocation:', err.message);
+    return res.status(500).json({ success: false, message: 'Server error deleting buyer allocation.' });
+  }
+});
+
+// Fetch single buyer allocation for public/buyer offer view (STRICT PRIVACY: Seller info masked)
+// Also returns linkedOffers for the same EnquiryId + RfqReference so Offer #2 links cleanly back to Offer #1
+app.get('/api/buyer-allocations/view/:ref', async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
+
+    await ensureBuyerAllocationsTable(pool);
+    await cleanupOrphanedBuyerAllocations(pool);
+
+    const ref = req.params.ref;
+    const request = pool.request();
+    request.input('Ref', sql.NVarChar(100), ref);
+
+    const result = await request.query(`
+      SELECT 
+        ba.Id,
+        ba.AllocationRef,
+        ba.EnquiryId,
+        ba.RfqReference,
+        ba.ProductName,
+        ba.Category,
+        ba.Grade,
+        ba.BuyerCompanyName,
+        ba.BuyerContactPerson,
+        ba.DeliveryLocation,
+        ba.Region,
+        ba.TotalPoolDemand,
+        ba.RequestedQuantity,
+        ba.AllocatedQuantity,
+        ba.Uom,
+        ba.OfferedUnitPrice,
+        ba.Currency,
+        ba.PriceBasis,
+        ba.FreightIncluded,
+        ba.FreightCharges,
+        ba.GstRate,
+        ba.GstAmount,
+        ba.OtherCharges,
+        ba.TotalBasicAmount,
+        ba.TotalEstimatedValue,
+        ba.DeliveryLeadTimeDays,
+        ba.ExpectedDispatchDate,
+        ba.ExpectedDeliveryDate,
+        ba.DeliverySchedule,
+        ba.TransportationResponsibility,
+        ba.SupplierPaymentTerms,
+        ba.AdvancePaymentPercentage,
+        ba.CreditPeriodDays,
+        ba.OfferValidityHours,
+        ba.OfferValidUntil,
+        ba.Status,
+        ba.OfferEmailSentAt,
+        ba.BuyerAcceptedAt,
+        ba.BuyerRemarks,
+        ba.OfferSequence,
+        ba.PreviousAllocationRef,
+        ba.BuyerNegotiatedPrice,
+        ba.BuyerNegotiatedTerms,
+        ba.BuyerNegotiatedAt,
+        ba.AdminNegotiationResponse,
+        ba.NegotiationStatus,
+        ba.CreatedAt
+      FROM [dbo].[BuyerAllocations] ba
+      INNER JOIN [dbo].[SupplyOfffertbl] s ON s.OfferReference = ba.OfferReference
+      INNER JOIN [dbo].[CollectiveEnquiries] ce ON ce.Id = ba.EnquiryId AND (ce.Status IS NULL OR ce.Status <> 'Cancelled')
+      WHERE ba.AllocationRef = @Ref OR CAST(ba.Id AS NVARCHAR(50)) = @Ref
+    `);
+
+    const record = result.recordset[0];
+    if (!record) {
+      return res.status(404).json({ success: false, message: 'Allocation offer not found or link has expired.' });
+    }
+
+    // STRICT PRIVACY: Seller name is intentionally masked
+    record.SourcingPartner = "Verified Synergy5M Consortium Partner";
+
+    // Fetch all linked offers for this same buyer enquiry & RFQ (seller identity strictly masked)
+    const linkedReq = pool.request();
+    linkedReq.input('EnquiryId', sql.Int, record.EnquiryId);
+    linkedReq.input('RfqReference', sql.NVarChar(100), record.RfqReference);
+    const linkedRes = await linkedReq.query(`
+      SELECT 
+        ba.Id,
+        ba.AllocationRef,
+        ISNULL(ba.OfferSequence, 1) AS OfferSequence,
+        ba.PreviousAllocationRef,
+        ba.OfferedUnitPrice,
+        ba.Currency,
+        ba.Uom,
+        ba.FreightIncluded,
+        ba.FreightCharges,
+        ba.GstRate,
+        ba.TotalEstimatedValue,
+        ba.DeliveryLeadTimeDays,
+        ba.SupplierPaymentTerms,
+        ba.Status,
+        ba.OfferValidUntil,
+        ba.OfferEmailSentAt,
+        ba.BuyerNegotiatedPrice,
+        ba.NegotiationStatus,
+        ba.CreatedAt
+      FROM [dbo].[BuyerAllocations] ba
+      INNER JOIN [dbo].[SupplyOfffertbl] s ON s.OfferReference = ba.OfferReference
+      INNER JOIN [dbo].[CollectiveEnquiries] ce ON ce.Id = ba.EnquiryId AND (ce.Status IS NULL OR ce.Status <> 'Cancelled')
+      WHERE ba.EnquiryId = @EnquiryId AND ba.RfqReference = @RfqReference
+      ORDER BY ISNULL(ba.OfferSequence, 1) ASC, ba.Id ASC
+    `);
+
+    const linkedOffers = (linkedRes.recordset || []).map((item, idx) => ({
+      ...item,
+      OfferSequence: item.OfferSequence || idx + 1,
+      SourcingPartner: `Verified Consortium Supplier #${item.OfferSequence || idx + 1}`
+    }));
+
+    return res.json({ success: true, data: record, linkedOffers });
+  } catch (err) {
+    console.error('Error fetching buyer offer view:', err.message);
+    return res.status(500).json({ success: false, message: 'Server error loading offer details.' });
+  }
+});
+
+// GET /api/commercial-evaluation/registered-buyers
+// Fetches ALL registered buyers for a product (from CollectiveEnquiries) and maps their sent quotations
+app.get('/api/commercial-evaluation/registered-buyers', async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.json({ success: true, buyers: [] });
+
+    await ensureBuyerAllocationsTable(pool);
+    await cleanupOrphanedBuyerAllocations(pool);
+
+    const { productName, rfqReference } = req.query;
+    if (!productName) {
+      return res.json({ success: true, buyers: [] });
+    }
+
+    const bReq = pool.request();
+    bReq.input('ProdName', sql.NVarChar(255), productName);
+    const bRes = await bReq.query(`
+      SELECT
+        ce.Id,
+        ce.ProductId,
+        ce.ProductName,
+        ce.CompanyName,
+        ce.ContactPerson,
+        ce.Email,
+        ce.Phone,
+        ce.RequiredQuantity,
+        ce.Uom,
+        ce.DeliveryLocation,
+        ISNULL(ce.Region, 'Domestic') AS Region,
+        ce.TargetDeliveryDate,
+        ce.Comments,
+        ISNULL(ce.Status, 'Submitted') AS Status,
+        ce.CreatedAt
+      FROM [dbo].[CollectiveEnquiries] ce
+      WHERE LOWER(LTRIM(RTRIM(ce.ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))
+        AND (ce.Status IS NULL OR ce.Status <> 'Cancelled')
+      ORDER BY ce.Id ASC
+    `);
+
+    const enquiries = bRes.recordset || [];
+
+    const aReq = pool.request();
+    aReq.input('ProdName', sql.NVarChar(255), productName);
+    let allocSql = `
+      SELECT
+        ba.*,
+        COALESCE(NULLIF(ba.VendorNameSnapshot, ''), s.VendorName, '') AS VendorName
+      FROM [dbo].[BuyerAllocations] ba
+      INNER JOIN [dbo].[SupplyOfffertbl] s ON s.OfferReference = ba.OfferReference
+      INNER JOIN [dbo].[CollectiveEnquiries] ce ON ce.Id = ba.EnquiryId AND (ce.Status IS NULL OR ce.Status <> 'Cancelled')
+      WHERE LOWER(LTRIM(RTRIM(ba.ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))
+    `;
+    if (rfqReference) {
+      aReq.input('RfqRef', sql.NVarChar(100), rfqReference);
+      allocSql += ` AND ba.RfqReference = @RfqRef`;
+    }
+    allocSql += ` ORDER BY ISNULL(ba.OfferSequence, 1) ASC, ba.Id ASC`;
+
+    const aRes = await aReq.query(allocSql);
+    const allocList = aRes.recordset || [];
+
+    const buyers = enquiries.map((enq) => ({
+      ...enq,
+      allocations: allocList.filter((a) => Number(a.EnquiryId) === Number(enq.Id))
+    }));
+
+    return res.json({ success: true, buyers });
+  } catch (err) {
+    console.error('Error fetching registered buyers for commercial evaluation:', err.message);
+    return res.status(500).json({ success: false, message: 'Server error fetching registered buyers.' });
+  }
+});
+
+// POST /api/buyer-allocations/send-quotations-to-buyer
+// Admin dispatches 1 or more anonymized seller quotations to selected (or all) registered buyers
+app.post('/api/buyer-allocations/send-quotations-to-buyer', async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
+
+    await ensureBuyerAllocationsTable(pool);
+    await cleanupOrphanedBuyerAllocations(pool);
+
+    const { rfqReference, productName, enquiryId, enquiryIds, offerRefs, customMessage } = req.body;
+    if (!rfqReference || !productName) {
+      return res.status(400).json({ success: false, message: 'rfqReference and productName are required.' });
+    }
+
+    const targetEnquiryIds = Array.isArray(enquiryIds) && enquiryIds.length > 0
+      ? enquiryIds.map((id) => parseInt(id, 10)).filter(Boolean)
+      : (enquiryId ? [parseInt(enquiryId, 10)] : []);
+
+    // 1. Load all active enquiries for this product (for pool demand math & filtering)
+    const allEnqReq = pool.request();
+    allEnqReq.input('ProdName', sql.NVarChar(255), productName);
+    const allEnqRes = await allEnqReq.query(`
+      SELECT * FROM [dbo].[CollectiveEnquiries]
+      WHERE LOWER(LTRIM(RTRIM(ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))
+        AND (Status IS NULL OR Status <> 'Cancelled')
+      ORDER BY Id ASC
+    `);
+    const allEnquiries = allEnqRes.recordset || [];
+    if (allEnquiries.length === 0) {
+      return res.status(404).json({ success: false, message: `No active buyer enquiries found for ${productName}.` });
+    }
+
+    const targetEnquiries = targetEnquiryIds.length > 0
+      ? allEnquiries.filter((e) => targetEnquiryIds.includes(Number(e.Id)))
+      : allEnquiries;
+
+    if (targetEnquiries.length === 0) {
+      return res.status(404).json({ success: false, message: 'Selected buyer enquiry could not be found.' });
+    }
+
+    // 2. Load selected seller quotations (or all received quotes for this product & RFQ)
+    const qReq = pool.request();
+    qReq.input('RfqRef', sql.NVarChar(100), rfqReference);
+    qReq.input('ProdName', sql.NVarChar(255), productName);
+    const qRes = await qReq.query(`
+      SELECT * FROM [dbo].[SupplyOfffertbl]
+      WHERE RfqReference = @RfqRef
+        AND LOWER(LTRIM(RTRIM(ProductName))) = LOWER(LTRIM(RTRIM(@ProdName)))
+      ORDER BY CreatedAt ASC, Id ASC
+    `);
+    let quotes = qRes.recordset || [];
+    if (Array.isArray(offerRefs) && offerRefs.length > 0) {
+      const wanted = new Set(offerRefs.map((r) => String(r).trim().toLowerCase()));
+      quotes = quotes.filter((q) => wanted.has(String(q.OfferReference || '').trim().toLowerCase()));
+    }
+
+    if (quotes.length === 0) {
+      return res.status(404).json({ success: false, message: 'No matching seller quotations found to send.' });
+    }
+
+    const totalPoolDemand = allEnquiries.reduce((sum, e) => sum + (parseFloat(e.RequiredQuantity) || 0), 0) || 1;
+    const appBaseUrl = process.env.APP_BASE_URL || (process.env.FRONTEND_URL ? process.env.FRONTEND_URL.replace(/\/$/, '') : 'https://synergy5m.com');
+    const salesEmail = process.env.SALES_EMAIL || process.env.SMTP_USER || "sales@synergy5m.com";
+
+    const emailTasks = [];
+    const dispatchedBuyers = [];
+
+    for (const enq of targetEnquiries) {
+      if (!enq.Email) continue;
+
+      const ensuredRefs = [];
+      for (const quote of quotes) {
+        const alloc = await upsertBuyerAllocationForQuoteAndEnquiry({
+          pool,
+          quote,
+          enq,
+          rfqReference,
+          productName,
+          totalPoolDemand
+        });
+        ensuredRefs.push(alloc.allocationRef);
+
+        const markReq = pool.request();
+        markReq.input('Ref', sql.NVarChar(100), alloc.allocationRef);
+        await markReq.query(`
+          UPDATE [dbo].[BuyerAllocations]
+          SET Status = CASE WHEN Status IN ('Accepted', 'Negotiation Requested', 'Negotiation Accepted') THEN Status ELSE 'Offer Sent' END,
+              OfferEmailSentAt = GETDATE(),
+              OfferValidUntil = DATEADD(hour, 48, GETDATE()),
+              UpdatedAt = GETDATE()
+          WHERE AllocationRef = @Ref;
+        `);
+      }
+
+      // Fetch all anonymized allocations for this buyer & RFQ (for email comparison table)
+      const optReq = pool.request();
+      optReq.input('EnquiryId', sql.Int, enq.Id);
+      optReq.input('RfqRef', sql.NVarChar(100), rfqReference);
+      const optRes = await optReq.query(`
+        SELECT
+          ba.AllocationRef,
+          ISNULL(ba.OfferSequence, 1) AS OfferSequence,
+          ba.OfferedUnitPrice,
+          ba.Currency,
+          ba.Uom,
+          ba.FreightIncluded,
+          ba.FreightCharges,
+          ba.GstRate,
+          ba.AllocatedQuantity,
+          ba.TotalEstimatedValue,
+          ba.DeliveryLeadTimeDays,
+          ba.SupplierPaymentTerms,
+          ba.Status
+        FROM [dbo].[BuyerAllocations] ba
+        INNER JOIN [dbo].[SupplyOfffertbl] s ON s.OfferReference = ba.OfferReference
+        WHERE ba.EnquiryId = @EnquiryId AND ba.RfqReference = @RfqRef
+        ORDER BY ISNULL(ba.OfferSequence, 1) ASC, ba.Id ASC
+      `);
+      const options = optRes.recordset || [];
+      if (options.length === 0) continue;
+
+      const emailHtml = buildConsolidatedBuyerQuotesEmailHtml({
+        buyer: enq,
+        productName,
+        rfqReference,
+        options,
+        appBaseUrl,
+        customMessage
+      });
+
+      const mailOptions = {
+        from: `"Synergy5M Procurement Consortium" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+        to: enq.Email,
+        subject: `${options.length} Quotations Received for ${productName} — Select Your Good-Fit Supplier(s) (${rfqReference})`,
+        html: emailHtml
+      };
+      if (salesEmail && salesEmail.toLowerCase() !== String(enq.Email).toLowerCase()) {
+        mailOptions.cc = salesEmail;
+      }
+
+      emailTasks.push({ to: enq.Email, mailOptions });
+      dispatchedBuyers.push({
+        enquiryId: enq.Id,
+        companyName: enq.CompanyName,
+        email: enq.Email,
+        quotesCount: options.length
+      });
+    }
+
+    if (emailTasks.length === 0) {
+      return res.status(400).json({ success: false, message: 'No buyer email addresses found for selected enquiries.' });
+    }
+
+    dispatchEmailTasksInBackground(emailTasks);
+
+    return res.json({
+      success: true,
+      dispatchedCount: dispatchedBuyers.length,
+      dispatchedBuyers,
+      message: `Confidential multi-quotation email dispatched to ${dispatchedBuyers.length} registered ${dispatchedBuyers.length === 1 ? 'buyer' : 'buyers'} (seller identities strictly hidden).`
+    });
+  } catch (err) {
+    console.error('Error dispatching quotations to buyer:', err.message);
+    return res.status(500).json({ success: false, message: `Server error sending quotations to buyer: ${err.message}` });
+  }
+});
+
+// Dispatch offer email to buyer ONLY when triggered from UI click (NEVER automatically)
+app.post('/api/buyer-allocations/send-email', async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
+
+    await ensureBuyerAllocationsTable(pool);
+
+    const { allocationRef } = req.body;
+    if (!allocationRef) {
+      return res.status(400).json({ success: false, message: 'allocationRef is required.' });
+    }
+
+    const request = pool.request();
+    request.input('Ref', sql.NVarChar(100), allocationRef);
+    const result = await request.query(`
+      SELECT * FROM [dbo].[BuyerAllocations] WHERE AllocationRef = @Ref OR CAST(Id AS NVARCHAR(50)) = @Ref
+    `);
+
+    const alloc = result.recordset[0];
+    if (!alloc) {
+      return res.status(404).json({ success: false, message: 'Allocation record not found.' });
+    }
+
+    if (!alloc.BuyerEmail) {
+      return res.status(400).json({ success: false, message: 'Buyer email address is missing for this allocation.' });
+    }
+
+    // Look for earlier offers sent/created for the same buyer enquiry + RFQ so the 2nd offer email links to the 1st offer
+    const earlierReq = pool.request();
+    earlierReq.input('EnquiryId', sql.Int, alloc.EnquiryId);
+    earlierReq.input('RfqReference', sql.NVarChar(100), alloc.RfqReference);
+    earlierReq.input('CurrentRef', sql.NVarChar(100), alloc.AllocationRef);
+    earlierReq.input('CurrentId', sql.Int, alloc.Id);
+    const earlierRes = await earlierReq.query(`
+      SELECT *
+      FROM [dbo].[BuyerAllocations]
+      WHERE EnquiryId = @EnquiryId
+        AND RfqReference = @RfqReference
+        AND AllocationRef <> @CurrentRef
+        AND (OfferEmailSentAt IS NOT NULL OR Id < @CurrentId)
+      ORDER BY ISNULL(OfferSequence, 1) ASC, Id ASC
+    `);
+
+    const earlierOffers = earlierRes.recordset || [];
+    const firstOffer = earlierOffers.length > 0 ? earlierOffers[0] : null;
+    const offerNumber = alloc.OfferSequence && alloc.OfferSequence > 1
+      ? alloc.OfferSequence
+      : earlierOffers.length + 1;
+
+    const appBaseUrl = process.env.APP_BASE_URL || (process.env.FRONTEND_URL ? process.env.FRONTEND_URL.replace(/\/$/, '') : 'https://synergy5m.com');
+    const salesEmail = process.env.SALES_EMAIL || process.env.SMTP_USER || "sales@synergy5m.com";
+
+    const emailHtml = buildBuyerOfferEmailHtml({
+      alloc,
+      firstOffer,
+      offerNumber,
+      appBaseUrl,
+      isRevisedNegotiation: alloc.Status === 'Negotiation Accepted'
+    });
+
+    const subject = firstOffer
+      ? `Additional Consortium Offer #${offerNumber} Ready: ${alloc.ProductName} (Linked to Offer #${firstOffer.AllocationRef})`
+      : alloc.Status === 'Negotiation Accepted'
+        ? `Negotiation Accepted — Updated Offer Ready: ${alloc.ProductName} (${alloc.AllocationRef})`
+        : `Consortium Offer Ready: ${alloc.ProductName} - Review Your Allocated Bulk Rate`;
 
     const mailOptions = {
       from: `"Synergy5M Procurement Consortium" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
       to: alloc.BuyerEmail,
-      subject: `Consortium Offer Ready: ${alloc.ProductName} - Review Your Allocated Bulk Rate`,
+      subject,
       html: emailHtml
     };
 
@@ -4076,18 +4910,24 @@ app.post('/api/buyer-allocations/send-email', async (req, res) => {
 
     const upReq = pool.request();
     upReq.input('Ref', sql.NVarChar(100), alloc.AllocationRef);
+    upReq.input('PrevRef', sql.NVarChar(100), firstOffer ? firstOffer.AllocationRef : (alloc.PreviousAllocationRef || null));
+    upReq.input('Seq', sql.Int, offerNumber);
     await upReq.query(`
       UPDATE [dbo].[BuyerAllocations]
-      SET Status = 'Offer Sent',
+      SET Status = CASE WHEN Status = 'Negotiation Accepted' THEN 'Negotiation Accepted' ELSE 'Offer Sent' END,
           OfferEmailSentAt = GETDATE(),
           OfferValidUntil = DATEADD(hour, 48, GETDATE()),
+          OfferSequence = COALESCE(OfferSequence, @Seq),
+          PreviousAllocationRef = COALESCE(PreviousAllocationRef, @PrevRef),
           UpdatedAt = GETDATE()
       WHERE AllocationRef = @Ref;
     `);
 
     return res.json({
       success: true,
-      message: `Consortium offer email successfully dispatched to ${alloc.BuyerEmail}. 48-hour validity countdown started.`
+      message: firstOffer
+        ? `Offer #${offerNumber} email dispatched to ${alloc.BuyerEmail} with direct reference link to Offer #1 (${firstOffer.AllocationRef}).`
+        : `Consortium offer email successfully dispatched to ${alloc.BuyerEmail}. 48-hour validity countdown started.`
     });
   } catch (err) {
     console.error('Error dispatching buyer offer email:', err.message);
@@ -4095,42 +4935,539 @@ app.post('/api/buyer-allocations/send-email', async (req, res) => {
   }
 });
 
-// Buyer acceptance or decline endpoint
+// Helper: sanitize buyer commercial remarks before forwarding to seller (strips email/phone PII)
+function sanitizeCommercialNoteForCounterparty(text) {
+  return String(text || '')
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[redacted-email]')
+    .replace(/(?:\+?\d[\d\s-]{7,}\d)/g, '[redacted-contact]')
+    .trim();
+}
+
+// Buyer response endpoint: Accept, Decline, or Request Negotiation
+// Sends confidential status emails to BOTH Buyer (seller masked) and Seller (buyer masked), plus Admin alert
 app.post('/api/buyer-allocations/respond', async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
 
-    const { allocationRef, response, remarks } = req.body;
+    await ensureBuyerAllocationsTable(pool);
+
+    const { allocationRef, response, remarks, negotiatedPrice, negotiatedTerms, approvedQuantity } = req.body;
     if (!allocationRef || !response) {
       return res.status(400).json({ success: false, message: 'allocationRef and response are required.' });
     }
 
-    const newStatus = response === 'accept' ? 'Accepted' : 'Declined';
-    const upReq = pool.request();
-    upReq.input('Ref', sql.NVarChar(100), allocationRef);
-    upReq.input('Status', sql.NVarChar(50), newStatus);
-    upReq.input('Remarks', sql.NVarChar(sql.MAX), remarks || '');
+    const allowedResponses = ['accept', 'decline', 'negotiate'];
+    if (!allowedResponses.includes(response)) {
+      return res.status(400).json({ success: false, message: 'Invalid response action. Use accept, decline, or negotiate.' });
+    }
 
-    await upReq.query(`
-      UPDATE [dbo].[BuyerAllocations]
-      SET Status = @Status,
-          BuyerRemarks = @Remarks,
-          BuyerAcceptedAt = CASE WHEN @Status = 'Accepted' THEN GETDATE() ELSE BuyerAcceptedAt END,
-          UpdatedAt = GETDATE()
-      WHERE AllocationRef = @Ref;
-    `);
+    // Fetch existing record for context & email alert
+    const curReq = pool.request();
+    curReq.input('Ref', sql.NVarChar(100), allocationRef);
+    const curRes = await curReq.query(`SELECT TOP 1 * FROM [dbo].[BuyerAllocations] WHERE AllocationRef = @Ref OR CAST(Id AS NVARCHAR(50)) = @Ref`);
+    const alloc = curRes.recordset[0];
+    if (!alloc) {
+      return res.status(404).json({ success: false, message: 'Allocation offer not found.' });
+    }
+
+    const parsedNegPrice = negotiatedPrice !== undefined && negotiatedPrice !== null && String(negotiatedPrice).trim() !== ''
+      ? parseFloat(negotiatedPrice)
+      : null;
+
+    const parsedApprovedQty = approvedQuantity !== undefined && approvedQuantity !== null && String(approvedQuantity).trim() !== ''
+      ? parseFloat(approvedQuantity)
+      : null;
+
+    if (response === 'negotiate' && (!parsedNegPrice || parsedNegPrice <= 0) && !String(remarks || negotiatedTerms || '').trim()) {
+      return res.status(400).json({ success: false, message: 'Please enter a target unit price or negotiation terms.' });
+    }
+
+    const newStatus = response === 'accept'
+      ? 'Accepted'
+      : response === 'negotiate'
+        ? 'Negotiation Requested'
+        : 'Declined';
+
+    const combinedNegTerms = [negotiatedTerms, remarks].filter(Boolean).join(' — ');
+    const salesEmail = process.env.SALES_EMAIL || process.env.SMTP_USER || "sales@synergy5m.com";
+    const appBaseUrl = process.env.APP_BASE_URL || (process.env.FRONTEND_URL ? process.env.FRONTEND_URL.replace(/\/$/, '') : 'https://synergy5m.com');
+
+    let finalQty = parseFloat(alloc.AllocatedQuantity) || 0;
+    let finalEstimated = parseFloat(alloc.TotalEstimatedValue) || 0;
+    const unitPrice = parseFloat(alloc.OfferedUnitPrice) || 0;
+    const currencySym = alloc.Currency === 'USD' ? '$' : '₹';
+
+    const upReq = pool.request();
+    upReq.input('Ref', sql.NVarChar(100), alloc.AllocationRef);
+    upReq.input('Status', sql.NVarChar(50), newStatus);
+    upReq.input('Remarks', sql.NVarChar(sql.MAX), remarks || combinedNegTerms || '');
+    upReq.input('NegPrice', sql.Decimal(18, 2), Number.isFinite(parsedNegPrice) ? parsedNegPrice : null);
+    upReq.input('NegTerms', sql.NVarChar(sql.MAX), combinedNegTerms || '');
+
+    if (response === 'negotiate') {
+      await upReq.query(`
+        UPDATE [dbo].[BuyerAllocations]
+        SET Status = @Status,
+            BuyerRemarks = @Remarks,
+            BuyerNegotiatedPrice = @NegPrice,
+            BuyerNegotiatedTerms = @NegTerms,
+            BuyerNegotiatedAt = GETDATE(),
+            NegotiationStatus = 'Pending Review',
+            UpdatedAt = GETDATE()
+        WHERE AllocationRef = @Ref;
+      `);
+    } else if (response === 'accept' && Number.isFinite(parsedApprovedQty) && parsedApprovedQty > 0) {
+      finalQty = parsedApprovedQty;
+      const gstRateNum = parseFloat(String(alloc.GstRate || '18%').replace(/[^0-9.]/g, '')) || 18;
+      const totalBasic = Math.round(parsedApprovedQty * unitPrice);
+      const totalFreight = alloc.FreightIncluded ? 0 : Math.round((parseFloat(alloc.FreightCharges) || 0) * parsedApprovedQty);
+      const totalGst = Math.round((totalBasic * gstRateNum) / 100);
+      finalEstimated = totalBasic + totalFreight + totalGst;
+
+      upReq.input('AppQty', sql.Decimal(18, 2), parsedApprovedQty);
+      upReq.input('TotalBasic', sql.Decimal(18, 2), totalBasic);
+      upReq.input('GstAmount', sql.Decimal(18, 2), totalGst);
+      upReq.input('TotalEstimated', sql.Decimal(18, 2), finalEstimated);
+      await upReq.query(`
+        UPDATE [dbo].[BuyerAllocations]
+        SET Status = 'Accepted',
+            AllocatedQuantity = @AppQty,
+            TotalBasicAmount = @TotalBasic,
+            GstAmount = @GstAmount,
+            TotalEstimatedValue = @TotalEstimated,
+            BuyerRemarks = @Remarks,
+            BuyerAcceptedAt = GETDATE(),
+            UpdatedAt = GETDATE()
+        WHERE AllocationRef = @Ref;
+      `);
+    } else {
+      await upReq.query(`
+        UPDATE [dbo].[BuyerAllocations]
+        SET Status = @Status,
+            BuyerRemarks = @Remarks,
+            BuyerAcceptedAt = CASE WHEN @Status = 'Accepted' THEN GETDATE() ELSE BuyerAcceptedAt END,
+            UpdatedAt = GETDATE()
+        WHERE AllocationRef = @Ref;
+      `);
+    }
+
+    // Look up matching seller quote for Seller email dispatch (Buyer identity remains strictly hidden)
+    let sellerQuote = null;
+    if (alloc.OfferReference) {
+      const qRes = await pool.request()
+        .input('OfferRef', sql.NVarChar(100), alloc.OfferReference)
+        .query(`SELECT TOP 1 * FROM [dbo].[SupplyOfffertbl] WHERE OfferReference = @OfferRef`);
+      sellerQuote = qRes.recordset[0] || null;
+    }
+
+    const emailTasks = [];
+    const portalUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(alloc.AllocationRef)}`;
+    const optionLabel = `Supplier Option #${alloc.OfferSequence || 1}`;
+    const maskedBuyerLabel = `Verified Consortium Buyer #BUYER-${alloc.EnquiryId}`;
+    const maskedBuyerDest = alloc.DeliveryLocation || alloc.Region || 'Domestic';
+    const safeBuyerNoteForSeller = sanitizeCommercialNoteForCounterparty(combinedNegTerms || remarks);
+
+    // 1. Always notify Synergy5M Admin (full details for mediation)
+    emailTasks.push({
+      to: salesEmail,
+      mailOptions: {
+        from: `"Synergy5M Procurement Consortium" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+        to: salesEmail,
+        subject: response === 'accept'
+          ? `✅ Buyer Approved ${optionLabel}: ${alloc.BuyerCompanyName} (${alloc.AllocationRef})`
+          : response === 'negotiate'
+            ? `💬 Buyer Negotiation Request: ${alloc.BuyerCompanyName} (${alloc.AllocationRef})`
+            : `❌ Buyer Declined ${optionLabel}: ${alloc.BuyerCompanyName} (${alloc.AllocationRef})`,
+        html: `
+          <div style="font-family: Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #cbd5e1; border-radius: 10px; overflow: hidden;">
+            <div style="background: ${response === 'accept' ? '#059669' : response === 'negotiate' ? '#ea580c' : '#e11d48'}; color: #ffffff; padding: 16px 22px;">
+              <h3 style="margin: 0;">Buyer Response: ${newStatus}</h3>
+              <p style="margin: 4px 0 0; font-size: 12.5px;">Ref: ${alloc.AllocationRef} • RFQ: ${alloc.RfqReference}</p>
+            </div>
+            <div style="padding: 20px 22px; font-size: 13.5px; color: #1e293b; line-height: 1.6;">
+              <p><strong>Buyer:</strong> ${alloc.BuyerCompanyName} (${alloc.BuyerEmail})</p>
+              <p><strong>Selected Offer:</strong> ${optionLabel} (Seller: <strong>${sellerQuote?.VendorName || alloc.VendorNameSnapshot || alloc.OfferReference}</strong>)</p>
+              <p><strong>Product &amp; Volume:</strong> ${alloc.ProductName} · ${finalQty} ${alloc.Uom} @ ${currencySym}${unitPrice.toLocaleString('en-IN')}/${alloc.Uom}</p>
+              ${response === 'negotiate' ? `<p><strong>Buyer Target Rate:</strong> ${Number.isFinite(parsedNegPrice) ? `${currencySym}${Number(parsedNegPrice).toLocaleString('en-IN')}/${alloc.Uom}` : 'Terms Revision'}</p>` : ''}
+              <p><strong>Notes / Reason:</strong> ${combinedNegTerms || remarks || 'None provided'}</p>
+              <a href="${appBaseUrl}/commercial-evaluation" style="display: inline-block; background: #0e7c86; color: #ffffff; padding: 10px 18px; border-radius: 6px; text-decoration: none; font-weight: bold;">Open Commercial Evaluation</a>
+            </div>
+          </div>
+        `
+      }
+    });
+
+    // 2. Confidential confirmation email to BUYER (Zero Seller PII)
+    if (alloc.BuyerEmail) {
+      const buyerSubject = response === 'accept'
+        ? `✅ Offer Selection Confirmed: ${alloc.ProductName} (${alloc.AllocationRef})`
+        : response === 'negotiate'
+          ? `💬 Negotiation Request Sent: ${alloc.ProductName} (${alloc.AllocationRef})`
+          : `Offer Declined Confirmation: ${alloc.ProductName} (${alloc.AllocationRef})`;
+
+      const buyerMailHtml = `
+        <div style="font-family: Arial, sans-serif; max-width: 630px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+          <div style="background: ${response === 'accept' ? '#059669' : response === 'negotiate' ? '#ea580c' : '#475569'}; color: #ffffff; padding: 20px 24px;">
+            <h2 style="margin: 0; font-size: 19px;">
+              ${response === 'accept' ? '✅ Your Quotation Approval is Confirmed' : response === 'negotiate' ? '💬 Your Negotiation Request Has Been Forwarded' : 'Quotation Response Recorded'}
+            </h2>
+            <p style="margin: 4px 0 0; font-size: 12.5px; opacity: 0.9;">Synergy5M Procurement Consortium • ${optionLabel} (${alloc.AllocationRef})</p>
+          </div>
+          <div style="padding: 22px 26px; color: #1e293b; font-size: 14px; line-height: 1.6;">
+            <p>Dear <strong>${alloc.BuyerCompanyName || alloc.BuyerContactPerson || 'Valued Buyer'}</strong>,</p>
+            ${response === 'accept'
+              ? `<p>Thank you! Your selection and approval of <strong>${optionLabel}</strong> for <strong>${alloc.ProductName}</strong> (${finalQty} ${alloc.Uom} at <strong>${currencySym}${unitPrice.toLocaleString('en-IN')}/${alloc.Uom}</strong>, Total: <strong>${currencySym}${finalEstimated.toLocaleString('en-IN')}</strong>) has been confirmed. Our operations team is coordinating next steps and PO execution with the supplier.</p>`
+              : response === 'negotiate'
+                ? `<p>We have received your negotiation request for <strong>${optionLabel}</strong> on <strong>${alloc.ProductName}</strong>${Number.isFinite(parsedNegPrice) ? ` (Target Rate: <strong>${currencySym}${Number(parsedNegPrice).toLocaleString('en-IN')}/${alloc.Uom}</strong>)` : ''}. It has been forwarded confidentially to the supplier so they can submit a revised quotation for your verification.</p>`
+                : `<p>Your decision to decline <strong>${optionLabel}</strong> for <strong>${alloc.ProductName}</strong> has been recorded. If you received other supplier options for this requirement, you can still review or approve them anytime in your portal.</p>`
+            }
+            <div style="background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; padding: 10px 14px; margin: 14px 0; font-size: 12.5px; color: #0f766e;">
+              🔒 Supplier identities and contact information remain strictly confidential with Synergy5M LLP.
+            </div>
+            <div style="text-align: center; margin: 22px 0;">
+              <a href="${portalUrl}" target="_blank" style="background: #0e7c86; color: #ffffff; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold; display: inline-block;">
+                View Offer &amp; Comparison Portal
+              </a>
+            </div>
+          </div>
+        </div>
+      `;
+
+      emailTasks.push({
+        to: alloc.BuyerEmail,
+        mailOptions: {
+          from: `"Synergy5M Procurement Consortium" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+          to: alloc.BuyerEmail,
+          subject: buyerSubject,
+          html: buyerMailHtml
+        }
+      });
+    }
+
+    // 3. Confidential response email to SELLER (Zero Buyer PII)
+    if (sellerQuote && sellerQuote.VendorEmail) {
+      const targetRateForUrl = Number.isFinite(parsedNegPrice) && parsedNegPrice > 0 ? parsedNegPrice : (sellerQuote.OfferedUnitPrice || '');
+      const demandVal = sellerQuote.TotalRequiredDemand || sellerQuote.OfferedQuantity || finalQty || 0;
+      const reviseUrl = `${appBaseUrl}/vendor/supply-offer?mode=revise&rfq=${encodeURIComponent(sellerQuote.RfqReference)}&offerRef=${encodeURIComponent(sellerQuote.OfferReference)}&allocRef=${encodeURIComponent(alloc.AllocationRef)}&prodId=${encodeURIComponent(sellerQuote.OpportunityId || '')}&vendor=${encodeURIComponent(sellerQuote.VendorName)}&email=${encodeURIComponent(sellerQuote.VendorEmail || '')}&product=${encodeURIComponent(sellerQuote.ProductName)}&category=${encodeURIComponent(sellerQuote.Category || '')}&grade=${encodeURIComponent(sellerQuote.Grade || '')}&demand=${encodeURIComponent(demandVal)}&uom=${encodeURIComponent(sellerQuote.Uom || alloc.Uom || 'MT')}&dest=${encodeURIComponent(sellerQuote.Destination || '')}&counterRate=${encodeURIComponent(targetRateForUrl)}&prevRate=${encodeURIComponent(sellerQuote.OfferedUnitPrice || '')}`;
+      const viewPdfUrl = `${appBaseUrl}/supply-offer/view?offerRef=${encodeURIComponent(sellerQuote.OfferReference)}`;
+
+      // Also keep seller's quote record updated on negotiation
+      if (response === 'negotiate') {
+        const negNote = `[BUYER NEGOTIATION REQUESTED ${new Date().toISOString().split('T')[0]}]: ${maskedBuyerLabel} (${maskedBuyerDest}) | Qty: ${finalQty} ${alloc.Uom} | Target: ${Number.isFinite(parsedNegPrice) ? `₹${parsedNegPrice}` : 'Terms Revision'}${safeBuyerNoteForSeller ? ` | Note: ${safeBuyerNoteForSeller}` : ''}`;
+        await pool.request()
+          .input('OfferRef', sql.NVarChar(100), sellerQuote.OfferReference)
+          .input('NegNote', sql.NVarChar(sql.MAX), negNote)
+          .query(`
+            UPDATE [dbo].[SupplyOfffertbl]
+            SET Status = CASE WHEN Status IN ('Awarded', 'Split Awarded') THEN Status ELSE 'Under Negotiation' END,
+                CommercialRemarks = ISNULL(CommercialRemarks + CHAR(13) + CHAR(10), '') + @NegNote,
+                UpdatedAt = GETDATE()
+            WHERE OfferReference = @OfferRef;
+          `);
+      }
+
+      const sellerSubject = response === 'accept'
+        ? `🎉 Quotation Selected by Consortium Buyer: ${sellerQuote.ProductName} (${sellerQuote.OfferReference})`
+        : response === 'negotiate'
+          ? `💬 Negotiation Requested by Consortium Buyer: ${sellerQuote.ProductName} (${sellerQuote.OfferReference})`
+          : `Quotation Status Update (Not Selected): ${sellerQuote.ProductName} (${sellerQuote.OfferReference})`;
+
+      const sellerMailHtml = `
+        <div style="font-family: Arial, sans-serif; max-width: 640px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+          <div style="background: ${response === 'accept' ? '#059669' : response === 'negotiate' ? '#ea580c' : '#475569'}; color: #ffffff; padding: 20px 24px;">
+            <h2 style="margin: 0; font-size: 19px;">
+              ${response === 'accept' ? '🎉 Quotation Approved & Selected' : response === 'negotiate' ? '💬 Consortium Buyer Requested Negotiation' : 'Quotation Not Selected for This Allocation'}
+            </h2>
+            <p style="margin: 4px 0 0; font-size: 12.5px; opacity: 0.9;">Synergy5M B2B Consortium • Quotation Ref: ${sellerQuote.OfferReference}</p>
+          </div>
+          <div style="padding: 22px 26px; color: #1e293b; font-size: 14px; line-height: 1.6;">
+            <p>Dear <strong>${sellerQuote.VendorName || 'Partner'}</strong>,</p>
+            ${response === 'accept'
+              ? `<p>Great news! <strong>${maskedBuyerLabel}</strong> (Delivery Destination: <strong>${maskedBuyerDest}</strong>) has <strong>APPROVED / SELECTED</strong> your quotation (<strong>#${sellerQuote.VendorQuotationNo || sellerQuote.OfferReference}</strong>) for <strong>${sellerQuote.ProductName}</strong>.</p>`
+              : response === 'negotiate'
+                ? `<p><strong>${maskedBuyerLabel}</strong> (Delivery Destination: <strong>${maskedBuyerDest}</strong>) has reviewed your quotation (<strong>#${sellerQuote.VendorQuotationNo || sellerQuote.OfferReference}</strong>) for <strong>${sellerQuote.ProductName}</strong> and requested a <strong>negotiation / price revision</strong>.</p>`
+                : `<p>Please note that <strong>${maskedBuyerLabel}</strong> (Delivery Destination: <strong>${maskedBuyerDest}</strong>) has <strong>declined / did not select</strong> your quotation (<strong>#${sellerQuote.VendorQuotationNo || sellerQuote.OfferReference}</strong>) for <strong>${sellerQuote.ProductName}</strong> in this selection round.</p>`
+            }
+            <div style="background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; padding: 10px 14px; margin: 14px 0; font-size: 12.5px; color: #0f766e;">
+              🔒 <strong>Confidentiality Policy:</strong> Buyer company name, contact person, email, and phone remain strictly confidential with Synergy5M LLP. All negotiations and PO steps are coordinated exclusively through Synergy5M.
+            </div>
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 15px; margin: 16px 0;">
+              <ul style="margin: 0; padding-left: 18px; font-size: 13.5px;">
+                <li><strong>Consortium Buyer Reference:</strong> ${maskedBuyerLabel} (${maskedBuyerDest})</li>
+                <li><strong>Quantity:</strong> ${finalQty} ${sellerQuote.Uom || alloc.Uom || 'MT'}</li>
+                <li><strong>Your Quoted Rate:</strong> ₹${Number(sellerQuote.OfferedUnitPrice || 0).toLocaleString('en-IN')}/${sellerQuote.Uom || alloc.Uom || 'MT'}</li>
+                ${response === 'negotiate' ? `<li><strong>Buyer Target Rate:</strong> <b style="color: #ea580c;">${Number.isFinite(parsedNegPrice) ? `₹${Number(parsedNegPrice).toLocaleString('en-IN')}/${sellerQuote.Uom || alloc.Uom || 'MT'}` : 'Terms Revision Requested'}</b></li>` : ''}
+                ${safeBuyerNoteForSeller ? `<li><strong>Commercial Notes:</strong> ${safeBuyerNoteForSeller}</li>` : ''}
+              </ul>
+            </div>
+            <div style="text-align: center; margin: 24px 0;">
+              ${response === 'negotiate' ? `
+                <a href="${reviseUrl}" target="_blank" style="background: #ea580c; color: #ffffff; padding: 12px 22px; border-radius: 8px; text-decoration: none; font-weight: bold; display: inline-block; margin: 4px 6px;">
+                  🔄 Submit Revised Quotation for Buyer Verification
+                </a>
+              ` : ''}
+              <a href="${viewPdfUrl}" target="_blank" style="background: #0e7c86; color: #ffffff; padding: 12px 22px; border-radius: 8px; text-decoration: none; font-weight: bold; display: inline-block; margin: 4px 6px;">
+                📄 View Your Quotation PDF
+              </a>
+            </div>
+          </div>
+        </div>
+      `;
+
+      emailTasks.push({
+        to: sellerQuote.VendorEmail,
+        mailOptions: {
+          from: `"Synergy5M Procurement Consortium" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+          to: sellerQuote.VendorEmail,
+          subject: sellerSubject,
+          html: sellerMailHtml
+        }
+      });
+    }
+
+    dispatchEmailTasksInBackground(emailTasks);
 
     return res.json({
       success: true,
       status: newStatus,
       message: newStatus === 'Accepted'
-        ? 'Thank you! Your allocation acceptance has been recorded. Please proceed to issue your official Purchase Order.'
-        : 'Your response has been recorded.'
+        ? 'Thank you! Your approval is confirmed and confidential notifications have been sent to both you and the supplier.'
+        : newStatus === 'Negotiation Requested'
+          ? 'Your negotiation request has been submitted and confidentially routed to the supplier. You will be notified once a revised quotation is ready for verification.'
+          : 'Your decline decision has been recorded and confidential notifications have been sent.'
     });
   } catch (err) {
     console.error('Error responding to buyer allocation:', err.message);
     return res.status(500).json({ success: false, message: 'Server error recording response.' });
+  }
+});
+
+// Admin decision on a buyer's negotiation request (Accept for Negotiation / Revised Offer / Decline Negotiation)
+// Emails BOTH Buyer (without disclosing Seller details) AND Seller (without disclosing Buyer details)
+app.post('/api/buyer-allocations/negotiation-decision', async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
+
+    await ensureBuyerAllocationsTable(pool);
+
+    const { allocationRef, decision, revisedUnitPrice, adminRemarks, sendEmail, sendSellerEmail } = req.body;
+    if (!allocationRef || !decision) {
+      return res.status(400).json({ success: false, message: 'allocationRef and decision are required.' });
+    }
+
+    const curReq = pool.request();
+    curReq.input('Ref', sql.NVarChar(100), allocationRef);
+    const curRes = await curReq.query(`SELECT * FROM [dbo].[BuyerAllocations] WHERE AllocationRef = @Ref OR CAST(Id AS NVARCHAR(50)) = @Ref`);
+    const alloc = curRes.recordset[0];
+    if (!alloc) {
+      return res.status(404).json({ success: false, message: 'Allocation record not found.' });
+    }
+
+    const isAcceptNeg = decision === 'accept-negotiation';
+    const nextUnitPrice = isAcceptNeg
+      ? (revisedUnitPrice !== undefined && revisedUnitPrice !== null && String(revisedUnitPrice).trim() !== ''
+        ? parseFloat(revisedUnitPrice)
+        : (alloc.BuyerNegotiatedPrice !== null ? parseFloat(alloc.BuyerNegotiatedPrice) : parseFloat(alloc.OfferedUnitPrice)))
+      : parseFloat(alloc.OfferedUnitPrice);
+
+    const qty = parseFloat(alloc.AllocatedQuantity) || 0;
+    const gstRateNum = parseFloat(String(alloc.GstRate || '18%').replace(/[^0-9.]/g, '')) || 18;
+    const totalBasic = Math.round(qty * nextUnitPrice);
+    const totalFreight = alloc.FreightIncluded ? 0 : Math.round((parseFloat(alloc.FreightCharges) || 0) * qty);
+    const totalGst = Math.round((totalBasic * gstRateNum) / 100);
+    const totalEstimated = totalBasic + totalFreight + totalGst;
+
+    const newStatus = isAcceptNeg ? 'Negotiation Accepted' : 'Offer Sent';
+    const newNegStatus = isAcceptNeg ? 'Accepted for Negotiation' : 'Negotiation Declined';
+
+    const upReq = pool.request();
+    upReq.input('Ref', sql.NVarChar(100), alloc.AllocationRef);
+    upReq.input('Status', sql.NVarChar(50), newStatus);
+    upReq.input('NegStatus', sql.NVarChar(50), newNegStatus);
+    upReq.input('UnitPrice', sql.Decimal(18, 2), nextUnitPrice);
+    upReq.input('TotalBasic', sql.Decimal(18, 2), totalBasic);
+    upReq.input('GstAmount', sql.Decimal(18, 2), totalGst);
+    upReq.input('TotalEstimated', sql.Decimal(18, 2), totalEstimated);
+    upReq.input('AdminResp', sql.NVarChar(sql.MAX), adminRemarks || '');
+
+    await upReq.query(`
+      UPDATE [dbo].[BuyerAllocations]
+      SET Status = @Status,
+          NegotiationStatus = @NegStatus,
+          OfferedUnitPrice = @UnitPrice,
+          TotalBasicAmount = @TotalBasic,
+          GstAmount = @GstAmount,
+          TotalEstimatedValue = @TotalEstimated,
+          AdminNegotiationResponse = @AdminResp,
+          OfferValidUntil = DATEADD(hour, 48, GETDATE()),
+          UpdatedAt = GETDATE()
+      WHERE AllocationRef = @Ref;
+    `);
+
+    const appBaseUrl = process.env.APP_BASE_URL || (process.env.FRONTEND_URL ? process.env.FRONTEND_URL.replace(/\/$/, '') : 'https://synergy5m.com');
+    const salesEmail = process.env.SALES_EMAIL || process.env.SMTP_USER || "sales@synergy5m.com";
+    const emailTasksToDispatch = [];
+    let buyerNotified = false;
+    let sellerNotified = false;
+
+    // 1. Dispatch confidential update email to Buyer (Seller identity strictly hidden)
+    if (sendEmail && alloc.BuyerEmail) {
+      const updatedAlloc = {
+        ...alloc,
+        OfferedUnitPrice: nextUnitPrice,
+        TotalBasicAmount: totalBasic,
+        GstAmount: totalGst,
+        TotalEstimatedValue: totalEstimated,
+        Status: newStatus,
+        NegotiationStatus: newNegStatus,
+        AdminNegotiationResponse: adminRemarks || ''
+      };
+
+      const earlierReq = pool.request();
+      earlierReq.input('EnquiryId', sql.Int, alloc.EnquiryId);
+      earlierReq.input('RfqReference', sql.NVarChar(100), alloc.RfqReference);
+      earlierReq.input('CurrentRef', sql.NVarChar(100), alloc.AllocationRef);
+      earlierReq.input('CurrentId', sql.Int, alloc.Id);
+      const earlierRes = await earlierReq.query(`
+        SELECT * FROM [dbo].[BuyerAllocations]
+        WHERE EnquiryId = @EnquiryId AND RfqReference = @RfqReference AND AllocationRef <> @CurrentRef AND (OfferEmailSentAt IS NOT NULL OR Id < @CurrentId)
+        ORDER BY ISNULL(OfferSequence, 1) ASC, Id ASC
+      `);
+      const earlierOffers = earlierRes.recordset || [];
+      const firstOffer = earlierOffers.length > 0 ? earlierOffers[0] : null;
+      const offerNumber = alloc.OfferSequence || earlierOffers.length + 1;
+
+      const buyerMailOptions = {
+        from: `"Synergy5M Procurement Consortium" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+        to: alloc.BuyerEmail,
+        subject: isAcceptNeg
+          ? `🤝 Accepted for Negotiation: Updated Offer Ready for ${alloc.ProductName} (${alloc.AllocationRef})`
+          : `Consortium Update on Your Negotiation Request: ${alloc.ProductName} (${alloc.AllocationRef})`,
+        html: buildBuyerOfferEmailHtml({
+          alloc: updatedAlloc,
+          firstOffer,
+          offerNumber,
+          appBaseUrl,
+          isRevisedNegotiation: isAcceptNeg
+        })
+      };
+      if (salesEmail && salesEmail.toLowerCase() !== alloc.BuyerEmail.toLowerCase()) {
+        buyerMailOptions.cc = salesEmail;
+      }
+      emailTasksToDispatch.push({ to: alloc.BuyerEmail, mailOptions: buyerMailOptions });
+      buyerNotified = true;
+    }
+
+    // 2. When Accepted for Negotiation, ALSO dispatch confidential negotiation email to Seller (Buyer identity strictly hidden)
+    const shouldEmailSeller = isAcceptNeg && (sendSellerEmail !== false);
+    if (shouldEmailSeller && alloc.OfferReference) {
+      const qCheck = await pool.request()
+        .input('OfferRef', sql.NVarChar(100), alloc.OfferReference)
+        .query(`SELECT TOP 1 * FROM [dbo].[SupplyOfffertbl] WHERE OfferReference = @OfferRef`);
+      const quote = qCheck.recordset[0];
+
+      if (quote) {
+        // Record anonymized negotiation note on seller quotation
+        const sellerNoteText = `[BUYER NEGOTIATION ACCEPTED ${new Date().toISOString().split('T')[0]}]: Consortium Buyer Ref #BUYER-${alloc.EnquiryId} (${alloc.DeliveryLocation || alloc.Region || 'Domestic'}) | Qty: ${alloc.AllocatedQuantity} ${quote.Uom || alloc.Uom} | Target Rate: ₹${nextUnitPrice}/${quote.Uom || alloc.Uom} | Note: ${adminRemarks || 'Please review and confirm revised rate.'}`;
+        await pool.request()
+          .input('OfferRef', sql.NVarChar(100), quote.OfferReference)
+          .input('Note', sql.NVarChar(sql.MAX), sellerNoteText)
+          .query(`
+            UPDATE [dbo].[SupplyOfffertbl]
+            SET Status = CASE WHEN Status IN ('Awarded', 'Split Awarded') THEN Status ELSE 'Under Negotiation' END,
+                CommercialRemarks = ISNULL(CommercialRemarks + CHAR(13) + CHAR(10), '') + @Note,
+                UpdatedAt = GETDATE()
+            WHERE OfferReference = @OfferRef;
+          `);
+
+        if (quote.VendorEmail) {
+          const demandVal = quote.TotalRequiredDemand || quote.OfferedQuantity || alloc.AllocatedQuantity || 0;
+          const reSubmitUrl = `${appBaseUrl}/vendor/supply-offer?mode=revise&rfq=${encodeURIComponent(quote.RfqReference)}&offerRef=${encodeURIComponent(quote.OfferReference)}&allocRef=${encodeURIComponent(alloc.AllocationRef)}&prodId=${encodeURIComponent(quote.OpportunityId || '')}&vendor=${encodeURIComponent(quote.VendorName)}&email=${encodeURIComponent(quote.VendorEmail || '')}&product=${encodeURIComponent(quote.ProductName)}&category=${encodeURIComponent(quote.Category || '')}&grade=${encodeURIComponent(quote.Grade || '')}&demand=${encodeURIComponent(demandVal)}&uom=${encodeURIComponent(quote.Uom || 'MT')}&dest=${encodeURIComponent(quote.Destination || '')}&counterRate=${encodeURIComponent(nextUnitPrice)}&prevRate=${encodeURIComponent(quote.OfferedUnitPrice || '')}`;
+          const viewDocUrl = `${appBaseUrl}/supply-offer/view?offerRef=${encodeURIComponent(quote.OfferReference)}`;
+
+          // STRICT ZERO-BUYER-DISCLOSURE: Buyer name, email, phone, and contact person are completely masked
+          const sellerHtml = `
+            <div style="font-family: Arial, sans-serif; max-width: 650px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
+              <div style="background: linear-gradient(135deg, #f97316 0%, #ea580c 100%); padding: 24px; color: #ffffff; text-align: center;">
+                <h2 style="margin: 0; font-size: 21px;">💬 Consortium Buyer Negotiation Request</h2>
+                <p style="margin: 6px 0 0; font-size: 13.5px; opacity: 0.9;">Synergy5M B2B Procurement Consortium • Ref: ${quote.OfferReference}</p>
+              </div>
+              <div style="padding: 24px; color: #1e293b; line-height: 1.6; font-size: 14px;">
+                <p>Dear <strong>${quote.VendorName || 'Partner'}</strong>,</p>
+                <p>Your quotation (<strong>#${quote.VendorQuotationNo || quote.OfferReference}</strong>) for <strong>${quote.ProductName}</strong> has been shortlisted by a <strong>Verified Synergy5M Consortium Buyer</strong> (Destination: <strong>${alloc.DeliveryLocation || alloc.Region || 'Domestic'}</strong>), who has submitted a negotiation proposal for immediate confirmation.</p>
+
+                <div style="background-color: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; padding: 10px 14px; margin: 14px 0; font-size: 12.5px; color: #0f766e;">
+                  🔒 <strong>Confidentiality Policy:</strong> Buyer company identity and contact information remain strictly confidential with Synergy5M LLP. All price revisions and order coordination are managed solely through Synergy5M.
+                </div>
+
+                <div style="background-color: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; padding: 16px; margin: 18px 0;">
+                  <ul style="margin: 0; padding-left: 20px; color: #c2410c; font-size: 14px;">
+                    <li><strong>Product:</strong> ${quote.ProductName} (${quote.Grade || 'Standard'})</li>
+                    <li><strong>Consortium Buyer Reference:</strong> Verified Buyer #BUYER-${alloc.EnquiryId}</li>
+                    <li><strong>Required Volume:</strong> ${alloc.AllocatedQuantity} ${quote.Uom || alloc.Uom || 'MT'}</li>
+                    <li><strong>Your Quoted Rate:</strong> ₹${Number(quote.OfferedUnitPrice || 0).toLocaleString('en-IN')}/${quote.Uom || alloc.Uom || 'MT'}</li>
+                    <li><strong>Proposed Target Rate:</strong> <b style="font-size: 16px; color: #ea580c;">₹${Number(nextUnitPrice).toLocaleString('en-IN')}/${quote.Uom || alloc.Uom || 'MT'}</b></li>
+                    <li><strong>Consortium Negotiation Notes:</strong> ${adminRemarks || 'Immediate PO placement upon price/terms confirmation.'}</li>
+                  </ul>
+                </div>
+
+                <p>Please review and submit your revised quotation or confirm acceptance through the Synergy5M portal below:</p>
+
+                <div style="text-align: center; margin: 26px 0;">
+                  <a href="${reSubmitUrl}" style="background-color: #ea580c; color: #ffffff; padding: 12px 22px; text-decoration: none; border-radius: 6px; font-weight: bold; font-size: 14px; display: inline-block; margin: 6px 8px;">
+                    🔄 Confirm / Send Revised Quotation
+                  </a>
+                  <a href="${viewDocUrl}" target="_blank" style="background-color: #0e7c86; color: #ffffff; padding: 12px 22px; text-decoration: none; border-radius: 6px; font-weight: bold; font-size: 14px; display: inline-block; margin: 6px 8px;">
+                    📄 View Original Offer PDF
+                  </a>
+                </div>
+              </div>
+            </div>
+          `;
+
+          const sellerMailOptions = {
+            from: `"Synergy5M Procurement Consortium" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+            to: quote.VendorEmail,
+            subject: `Consortium Negotiation Request: ${quote.ProductName} (${quote.OfferReference}) — Target ₹${nextUnitPrice}/${quote.Uom || alloc.Uom || 'MT'}`,
+            html: sellerHtml
+          };
+          if (salesEmail && salesEmail.toLowerCase() !== quote.VendorEmail.toLowerCase()) {
+            sellerMailOptions.cc = salesEmail;
+          }
+          emailTasksToDispatch.push({ to: quote.VendorEmail, mailOptions: sellerMailOptions });
+          sellerNotified = true;
+        }
+      }
+    }
+
+    if (emailTasksToDispatch.length > 0) {
+      dispatchEmailTasksInBackground(emailTasksToDispatch);
+    }
+
+    let message = isAcceptNeg
+      ? `Offer ${alloc.AllocationRef} updated to ₹${nextUnitPrice}/${alloc.Uom} and marked Accepted for Negotiation.`
+      : `Negotiation declined on ${alloc.AllocationRef}; original rate maintained.`;
+    if (buyerNotified && sellerNotified) {
+      message += ' Confidential negotiation emails dispatched to BOTH Buyer and Seller (identities strictly hidden from each other).';
+    } else if (buyerNotified) {
+      message += ' Confidential update email dispatched to Buyer.';
+    } else if (sellerNotified) {
+      message += ' Confidential negotiation email dispatched to Seller.';
+    }
+
+    return res.json({
+      success: true,
+      status: newStatus,
+      negotiationStatus: newNegStatus,
+      buyerNotified,
+      sellerNotified,
+      message
+    });
+  } catch (err) {
+    console.error('Error processing negotiation decision:', err.message);
+    return res.status(500).json({ success: false, message: 'Server error updating negotiation decision.' });
   }
 });
 

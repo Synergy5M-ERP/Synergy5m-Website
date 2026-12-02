@@ -248,7 +248,7 @@ const [newVendorCategory] = useState('General');
       {/* Top Navigation Bar */}
       <div style={styles.topBar}>
         <div style={styles.topBarLeft}>
-          <div style={styles.brandMarkSmall}>S5</div>
+          <div style={styles.brandMarkSmall}>A</div>
           <div>
             <div style={styles.topBarTitle}>Synergy 5M</div>
             <div style={styles.topBarSubtitle}>Vendor WhatsApp Dispatch Center</div>

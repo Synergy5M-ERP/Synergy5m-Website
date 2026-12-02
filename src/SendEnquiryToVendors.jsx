@@ -334,7 +334,7 @@ export default function SendEnquiryToVendors() {
             <header className="sev-top">
                 <div className="sev-top-in">
                     <div className="sev-brand">
-                        <div className="sev-mark">S5</div>
+                        <div className="sev-mark">A</div>
                         <div>
                             <b>Synergy 5M</b>
                             <span>Collective Procurement • Vendor RFQ Dispatch</span>

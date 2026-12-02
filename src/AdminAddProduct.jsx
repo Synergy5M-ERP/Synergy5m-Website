@@ -39,8 +39,9 @@ import {
   Send,
   TrendingUp,
   ArrowUpRight,
-  Lock,
-  Award
+
+  Award,
+  ShieldCheck
 } from 'lucide-react';
 import './AdminAddProduct.css';
 
@@ -57,6 +58,8 @@ const CATEGORIES = [
   'DRUG INTERMEDIATES',
   'BAGS, ROLLS, SHEETS, LINER(LD, HD, PP, HM)'
 ];
+
+const DEFAULT_UOM_OPTIONS = ['MT', 'Kg', 'Liters', 'Nos', 'Pieces', 'Bags', 'Meters'];
 
 // Pre-defined import countries
 const IMPORT_COUNTRIES = [
@@ -107,9 +110,11 @@ export default function AdminAddProduct({ initialTab }) {
   const [enquirySearch, setEnquirySearch] = useState('');
   const [enquiryStatusFilter, setEnquiryStatusFilter] = useState('All');
 
-  // Potential Vendor Categories state (dynamically fetched)
+  // Potential Vendor Categories & UOM Master states (dynamically fetched)
   const [categories, setCategories] = useState(CATEGORIES);
   const [loadingCategories, setLoadingCategories] = useState(false);
+  const [uomOptions, setUomOptions] = useState(DEFAULT_UOM_OPTIONS);
+  const [loadingUoms, setLoadingUoms] = useState(false);
 
   // Sidebar mobile toggle
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -192,11 +197,15 @@ export default function AdminAddProduct({ initialTab }) {
     setFormData((prev) => ({ ...prev, [field]: value }));
   };
 
-  // Image upload handling
+  // Image upload handling (max 5MB, JPG/PNG/WebP)
   const handleImageFileSelect = (file) => {
     if (!file) return;
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
       showToast('Only JPG, PNG, and WebP images are allowed.', 'error');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast('Image size must be 5MB or smaller.', 'error');
       return;
     }
     const reader = new FileReader();
@@ -217,6 +226,14 @@ export default function AdminAddProduct({ initialTab }) {
   // Additional image gallery handling
   const handleAdditionalImageSelect = (file) => {
     if (!file) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      showToast('Only JPG, PNG, and WebP images are allowed.', 'error');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast('Gallery image size must be 5MB or smaller.', 'error');
+      return;
+    }
     const reader = new FileReader();
     reader.onload = (e) => {
       setIsDirty(true);
@@ -375,6 +392,39 @@ export default function AdminAddProduct({ initialTab }) {
     }
   };
 
+  // Fetch Units of Measurement dynamically from [dbo].[UOMTbl]
+  const loadUomOptions = async () => {
+    try {
+      setLoadingUoms(true);
+      const res = await fetch('/api/units');
+      if (res.ok) {
+        const data = await res.json();
+        const rawList = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : []);
+        const cleaned = Array.from(
+          new Set(
+            rawList
+              .map((u) => (typeof u === 'string' ? u.trim() : String(u?.Unit_Of_Measurement || u || '').trim()))
+              .filter(Boolean)
+          )
+        );
+        if (cleaned.length > 0) {
+          setUomOptions(cleaned);
+          setFormData((prev) => {
+            if (!prev.uom) return prev;
+            const exact = cleaned.find((u) => u === prev.uom);
+            if (exact) return prev;
+            const caseMatch = cleaned.find((u) => u.toLowerCase() === prev.uom.toLowerCase());
+            return caseMatch ? { ...prev, uom: caseMatch } : prev;
+          });
+        }
+      }
+    } catch (e) {
+      console.warn('Could not load UOM options:', e);
+    } finally {
+      setLoadingUoms(false);
+    }
+  };
+
   // Live Supply Offer & RFQ Metrics state
   const [supplyMetrics, setSupplyMetrics] = useState({
     totalSent: 0,
@@ -417,6 +467,7 @@ export default function AdminAddProduct({ initialTab }) {
     loadDbProducts();
     loadEnquiries();
     loadVendorCategories();
+    loadUomOptions();
     loadSupplyMetrics();
   }, [loadSupplyMetrics]);
 
@@ -543,7 +594,7 @@ export default function AdminAddProduct({ initialTab }) {
     });
   }, [enquiries, enquirySearch, enquiryStatusFilter]);
 
-  // Validation rules
+  // Validation rules (aligned with active form fields only)
   const validationErrors = useMemo(() => {
     const errors = {};
 
@@ -556,6 +607,9 @@ export default function AdminAddProduct({ initialTab }) {
     if (!formData.gradeVariant.trim()) {
       errors.gradeVariant = 'Grade / variant is required';
     }
+    if (formData.hsnCode && formData.hsnCode.trim() && !/^\d{4,10}$/.test(formData.hsnCode.trim())) {
+      errors.hsnCode = 'HSN code must be 4 to 10 digits';
+    }
     if (!formData.shortDescription.trim()) {
       errors.shortDescription = 'Short description is required';
     } else if (formData.shortDescription.length > 150) {
@@ -567,17 +621,20 @@ export default function AdminAddProduct({ initialTab }) {
     if (!formData.uom) {
       errors.uom = 'Unit of measure is required';
     }
-    if (!formData.minEnquiryQuantity || parseFloat(formData.minEnquiryQuantity) <= 0) {
-      errors.minEnquiryQuantity = 'Valid minimum enquiry quantity is required';
+    const minQty = parseFloat(formData.minEnquiryQuantity);
+    if (!formData.minEnquiryQuantity || isNaN(minQty) || minQty <= 0) {
+      errors.minEnquiryQuantity = 'Valid minimum enquiry quantity (> 0) is required';
     }
-    if (
-      formData.maxEnquiryQuantity &&
-      parseFloat(formData.maxEnquiryQuantity) < parseFloat(formData.minEnquiryQuantity || 0)
-    ) {
-      errors.maxEnquiryQuantity = 'Maximum quantity must be greater than or equal to minimum quantity';
+    if (formData.maxEnquiryQuantity !== '' && formData.maxEnquiryQuantity !== null && formData.maxEnquiryQuantity !== undefined) {
+      const maxQty = parseFloat(formData.maxEnquiryQuantity);
+      if (isNaN(maxQty) || maxQty <= 0) {
+        errors.maxEnquiryQuantity = 'Maximum quantity must be greater than 0';
+      } else if (!isNaN(minQty) && maxQty < minQty) {
+        errors.maxEnquiryQuantity = 'Maximum quantity must be >= minimum quantity';
+      }
     }
     if (formData.sourcingOptions.length === 0) {
-      errors.sourcingOptions = 'At least one sourcing option (Domestic or Import) must be selected';
+      errors.sourcingOptions = 'Select at least one sourcing option (Domestic or Import)';
     }
     if (!formData.opportunityStatus) {
       errors.opportunityStatus = 'Opportunity status is required';
@@ -588,21 +645,7 @@ export default function AdminAddProduct({ initialTab }) {
       formData.enquiryOpeningDate &&
       new Date(formData.enquiryClosingDate) < new Date(formData.enquiryOpeningDate)
     ) {
-      errors.enquiryClosingDate = 'Closing date must be equal to or after the opening date';
-    }
-
-    // Platform Fee validation (Compulsory)
-    if (formData.sourcingOptions.includes('Domestic')) {
-      const domesticFee = parseFloat(formData.successFeeDomesticPercent);
-      if (isNaN(domesticFee) || domesticFee <= 0) {
-        errors.successFeeDomesticPercent = 'Platform Fee % for Domestic fulfillment is compulsory (must be > 0).';
-      }
-    }
-    if (formData.sourcingOptions.includes('Import')) {
-      const importFee = parseFloat(formData.successFeeImportPercent);
-      if (isNaN(importFee) || importFee <= 0) {
-        errors.successFeeImportPercent = 'Platform Fee % for Import fulfillment is compulsory (must be > 0).';
-      }
+      errors.enquiryClosingDate = 'Closing date must be on or after the opening date';
     }
 
     return errors;
@@ -628,8 +671,9 @@ export default function AdminAddProduct({ initialTab }) {
     return null;
   }, [formData.productName, formData.gradeVariant, dbProducts]);
 
-  // Form Completion Percentage
+  // Form Completion Percentage (aligned with active form fields)
   const completionPercentage = useMemo(() => {
+    const minQty = parseFloat(formData.minEnquiryQuantity);
     const requiredChecks = [
       Boolean(formData.productName.trim()),
       Boolean(formData.category),
@@ -637,16 +681,12 @@ export default function AdminAddProduct({ initialTab }) {
       Boolean(formData.shortDescription.trim() && formData.shortDescription.length <= 150),
       Boolean(formData.primaryImage),
       Boolean(formData.uom),
-      Boolean(formData.minEnquiryQuantity && parseFloat(formData.minEnquiryQuantity) > 0),
+      Boolean(formData.minEnquiryQuantity && !isNaN(minQty) && minQty > 0),
       formData.sourcingOptions.length > 0,
       Boolean(formData.opportunityStatus),
       Boolean(
         formData.enquiryClosingDate &&
         (!formData.enquiryOpeningDate || new Date(formData.enquiryClosingDate) >= new Date(formData.enquiryOpeningDate))
-      ),
-      Boolean(
-        (!formData.sourcingOptions.includes('Domestic') || (parseFloat(formData.successFeeDomesticPercent) > 0)) &&
-        (!formData.sourcingOptions.includes('Import') || (parseFloat(formData.successFeeImportPercent) > 0))
       )
     ];
 
@@ -872,7 +912,7 @@ export default function AdminAddProduct({ initialTab }) {
             {!sidebarCollapsed ? (
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-8 h-8 rounded-lg bg-[#0E7C86] flex items-center justify-center text-white font-bold text-sm shadow-sm flex-shrink-0">
-                  S5
+                  A
                 </div>
                 <div className="min-w-0">
                   <span className="font-bold text-sm tracking-tight text-white block truncate">Synergy5M</span>
@@ -889,7 +929,7 @@ export default function AdminAddProduct({ initialTab }) {
                 title="Expand sidebar"
                 aria-label="Expand sidebar"
               >
-                S5
+                A
                 {/* Floating Tooltip when collapsed */}
                 <div className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-3 hidden lg:flex items-center z-50 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
                   <div className="bg-[#0A1E33] text-white text-xs font-semibold px-2.5 py-1.5 rounded shadow-lg border border-slate-700 whitespace-nowrap">
@@ -1213,7 +1253,7 @@ export default function AdminAddProduct({ initialTab }) {
                 title="Admin Panel"
               >
                 <div className={`flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-3'}`}>
-                  <Send className="w-4 h-4 text-orange-400 flex-shrink-0" />
+                  <ShieldCheck className="w-4 h-4 text-orange-400 flex-shrink-0" />
                   {!sidebarCollapsed && <span>Admin Panel</span>}
                 </div>
                 {!sidebarCollapsed && (
@@ -1345,9 +1385,9 @@ export default function AdminAddProduct({ initialTab }) {
                   <button
                     type="button"
                     onClick={handlePublish}
-                    disabled={!isValid || isSubmitting}
+                    disabled={isSubmitting}
                     className="b2b-btn-primary text-xs sm:text-sm !min-h-[38px] !py-1.5 !px-4"
-                    title={!isValid ? 'Complete all required fields marked with * to publish' : 'Publish product'}
+                    title="Publish product"
                   >
                     {isSubmitting ? (
                       <span className="inline-block animate-spin mr-1">⌛</span>
@@ -1842,163 +1882,252 @@ export default function AdminAddProduct({ initialTab }) {
               </div>
             ) : activeAdminTab === 'form' ? (
               /* Two Column Layout Grid */
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                {/* Left Column: Form Section Cards (~70%) */}
-                <div className={`lg:col-span-8 space-y-6 ${mobileTab === 'preview' ? 'hidden lg:block' : 'block'}`}>
-                  {/* 1. Basic Details Card */}
-                  <section className="b2b-card p-6 " aria-labelledby="section-basic-details">
-                    <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                {/* Left Column: Single Compact Product Form Block (~70%) */}
+                <div className={`lg:col-span-8 ${mobileTab === 'preview' ? 'hidden lg:block' : 'block'}`}>
+                  <form onSubmit={handlePublish} noValidate className="b2b-card p-5 space-y-4">
+                    {/* Single Form Header */}
+                    <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                       <div>
-                        <h2 id="section-basic-details" className="text-base font-bold text-[#0F2A47] flex items-center gap-2">
-                          <span>1. Basic Details</span>
-                          <span className="text-rose-500 text-sm font-normal">* required</span>
+                        <h2 id="section-basic-details" className="text-base font-bold text-[#0F2A47]">
+                          Add Collective Buy Product
                         </h2>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Core product identification for the master catalogue.
+                          Catalogue identity, UOM &amp; quantity limits, sourcing channels, and enquiry window.
                         </p>
                       </div>
-                      <span className="px-2.5 py-1 text-[11px] font-semibold bg-slate-100 text-slate-600 rounded">
-                        Step 1 of 6
+                      <span className="text-[11px] font-medium text-rose-600 whitespace-nowrap">
+                        * Required
                       </span>
                     </div>
 
-
-
-                    <div className="space-y-4">
-                      {/* Product Name & Category */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {/* Validation Summary Banner when submitted with missing fields */}
+                    {hasAttemptedSubmit && !isValid && (
+                      <div className="bg-rose-50 border border-rose-200 rounded-md px-3.5 py-2.5 text-xs text-rose-800 flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0 mt-0.5" />
                         <div>
-                          <label htmlFor="productName" className="block text-xs font-semibold text-slate-700 mb-1">
-                            Product Name <span className="text-rose-500">*</span>
-                          </label>
-                          <input
-                            id="productName"
-                            type="text"
-                            className={`b2b-input ${hasAttemptedSubmit && validationErrors.productName ? 'has-error' : ''}`}
-                            placeholder="e.g. Suspension PVC Resin"
-                            value={formData.productName}
-                            onChange={(e) => updateField('productName', e.target.value)}
-                            aria-invalid={Boolean(validationErrors.productName)}
-                          />
-                          {hasAttemptedSubmit && validationErrors.productName && (
-                            <p className="text-xs text-rose-600 mt-1">{validationErrors.productName}</p>
-                          )}
-                        </div>
-
-                        <div>
-                          <label htmlFor="category" className="block text-xs font-semibold text-slate-700 mb-1">
-                            Category <span className="text-rose-500">*</span>
-                          </label>
-                          <select
-                            id="category"
-                            className={`b2b-input ${hasAttemptedSubmit && validationErrors.category ? 'has-error' : ''}`}
-                            value={formData.category}
-                            onChange={(e) => updateField('category', e.target.value)}
-                            aria-invalid={Boolean(validationErrors.category)}
-                          >
-                            <option value="">
-                              {loadingCategories ? '-- Loading Categories... --' : '-- Select Material Category --'}
-                            </option>
-                            {categories.map((cat) => (
-                              <option key={cat} value={cat}>
-                                {cat}
-                              </option>
-                            ))}
-                          </select>
-                          {hasAttemptedSubmit && validationErrors.category && (
-                            <p className="text-xs text-rose-600 mt-1">{validationErrors.category}</p>
-                          )}
+                          <span className="font-semibold">
+                            Please complete {Object.keys(validationErrors).length} highlighted field(s) before publishing.
+                          </span>
                         </div>
                       </div>
+                    )}
 
-                      {/* Grade & SKU */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
-                          <label htmlFor="gradeVariant" className="block text-xs font-semibold text-slate-700 mb-1">
-                            Grade / Variant <span className="text-rose-500">*</span>
-                          </label>
-                          <input
-                            id="gradeVariant"
-                            type="text"
-                            className={`b2b-input ${hasAttemptedSubmit && validationErrors.gradeVariant ? 'has-error' : ''}`}
-                            placeholder="e.g. K-67 / Injection Grade"
-                            value={formData.gradeVariant}
-                            onChange={(e) => updateField('gradeVariant', e.target.value)}
-                          />
-                          {hasAttemptedSubmit && validationErrors.gradeVariant && (
-                            <p className="text-xs text-rose-600 mt-1">{validationErrors.gradeVariant}</p>
-                          )}
-                        </div>
-
-                        <div>
-                          <label htmlFor="sku" className="block text-xs font-semibold text-slate-700 mb-1">
-                            Product Code / SKU <span className="text-slate-400 font-normal">(Optional)</span>
-                          </label>
-                          <input
-                            id="sku"
-                            type="text"
-                            className="b2b-input"
-                            placeholder="e.g. SYN-PVC-K67-DOM"
-                            value={formData.sku}
-                            onChange={(e) => updateField('sku', e.target.value)}
-                          />
-                        </div>
-                      </div>
-
-                      {/* HSN Code */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
-                          <label htmlFor="hsnCode" className="block text-xs font-semibold text-slate-700 mb-1">
-                            HSN Code <span className="text-slate-400 font-normal">(GST Classification)</span>
-                          </label>
-                          <input
-                            id="hsnCode"
-                            type="text"
-                            className="b2b-input"
-                            placeholder="e.g. 39041000"
-                            value={formData.hsnCode}
-                            onChange={(e) => updateField('hsnCode', e.target.value)}
-                          />
-                        </div>
-
-                        <div className="flex items-center text-xs text-slate-500 p-3 bg-slate-50 rounded-md border border-slate-200 mt-1 sm:mt-5">
-                          <HelpCircle className="w-4 h-4 text-slate-400 mr-2 flex-shrink-0" />
-                          <span>HSN ensures automated GST calculation on invoices and delivery challans.</span>
-                        </div>
-                      </div>
-
-                      {/* Short Description with 150 char counter */}
+                    {/* Row 1: Product Name, Category, Grade */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                       <div>
+                        <label htmlFor="productName" className="block text-xs font-semibold text-slate-700 mb-1">
+                          Product Name <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          id="productName"
+                          type="text"
+                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.productName ? 'has-error' : ''}`}
+                          placeholder="e.g. Suspension PVC Resin"
+                          value={formData.productName}
+                          onChange={(e) => updateField('productName', e.target.value)}
+                          aria-invalid={Boolean(hasAttemptedSubmit && validationErrors.productName)}
+                        />
+                        {hasAttemptedSubmit && validationErrors.productName && (
+                          <p className="text-[11px] text-rose-600 mt-1">{validationErrors.productName}</p>
+                        )}
+                      </div>
+
+                      <div>
+                        <label htmlFor="category" className="block text-xs font-semibold text-slate-700 mb-1">
+                          Category <span className="text-rose-500">*</span>
+                        </label>
+                        <select
+                          id="category"
+                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.category ? 'has-error' : ''}`}
+                          value={formData.category}
+                          onChange={(e) => updateField('category', e.target.value)}
+                          aria-invalid={Boolean(hasAttemptedSubmit && validationErrors.category)}
+                        >
+                          <option value="">
+                            {loadingCategories ? '-- Loading Categories... --' : '-- Select Category --'}
+                          </option>
+                          {categories.map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat}
+                            </option>
+                          ))}
+                        </select>
+                        {hasAttemptedSubmit && validationErrors.category && (
+                          <p className="text-[11px] text-rose-600 mt-1">{validationErrors.category}</p>
+                        )}
+                      </div>
+
+                      <div>
+                        <label htmlFor="gradeVariant" className="block text-xs font-semibold text-slate-700 mb-1">
+                          Grade / Variant <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          id="gradeVariant"
+                          type="text"
+                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.gradeVariant ? 'has-error' : ''}`}
+                          placeholder="e.g. K-67 / Injection Grade"
+                          value={formData.gradeVariant}
+                          onChange={(e) => updateField('gradeVariant', e.target.value)}
+                          aria-invalid={Boolean(hasAttemptedSubmit && validationErrors.gradeVariant)}
+                        />
+                        {hasAttemptedSubmit && validationErrors.gradeVariant && (
+                          <p className="text-[11px] text-rose-600 mt-1">{validationErrors.gradeVariant}</p>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Row 2: SKU, HSN Code, Delivery Window */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                      <div>
+                        <label htmlFor="sku" className="block text-xs font-semibold text-slate-700 mb-1">
+                          SKU <span className="text-slate-400 font-normal">(Optional)</span>
+                        </label>
+                        <input
+                          id="sku"
+                          type="text"
+                          className="b2b-input"
+                          placeholder="e.g. SYN-PVC-K67"
+                          value={formData.sku}
+                          onChange={(e) => updateField('sku', e.target.value)}
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="hsnCode" className="block text-xs font-semibold text-slate-700 mb-1">
+                          HSN Code <span className="text-slate-400 font-normal">(GST)</span>
+                        </label>
+                        <input
+                          id="hsnCode"
+                          type="text"
+                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.hsnCode ? 'has-error' : ''}`}
+                          placeholder="e.g. 39041000"
+                          value={formData.hsnCode}
+                          onChange={(e) => updateField('hsnCode', e.target.value)}
+                          aria-invalid={Boolean(hasAttemptedSubmit && validationErrors.hsnCode)}
+                        />
+                        {hasAttemptedSubmit && validationErrors.hsnCode && (
+                          <p className="text-[11px] text-rose-600 mt-1">{validationErrors.hsnCode}</p>
+                        )}
+                      </div>
+
+                      <div>
+                        <label htmlFor="defaultDeliveryWindow" className="block text-xs font-semibold text-slate-700 mb-1">
+                          Delivery Window <span className="text-slate-400 font-normal">(Optional)</span>
+                        </label>
+                        <input
+                          id="defaultDeliveryWindow"
+                          type="text"
+                          className="b2b-input"
+                          placeholder="e.g. 7 - 10 working days"
+                          value={formData.defaultDeliveryWindow}
+                          onChange={(e) => updateField('defaultDeliveryWindow', e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Row 3: UOM Dropdown (from UOMTbl), Min Qty, Max Qty */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                      <div>
+                        <label htmlFor="uom" className="block text-xs font-semibold text-slate-700 mb-1">
+                          Unit of Measure (UOM) <span className="text-rose-500">*</span>
+                        </label>
+                        <select
+                          id="uom"
+                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.uom ? 'has-error' : ''}`}
+                          value={formData.uom}
+                          onChange={(e) => updateField('uom', e.target.value)}
+                          aria-invalid={Boolean(hasAttemptedSubmit && validationErrors.uom)}
+                        >
+                          <option value="">
+                            {loadingUoms ? '-- Loading UOMs... --' : '-- Select Unit (UOM) --'}
+                          </option>
+                          {formData.uom && !uomOptions.includes(formData.uom) && (
+                            <option value={formData.uom}>{formData.uom}</option>
+                          )}
+                          {uomOptions.map((unit) => (
+                            <option key={unit} value={unit}>
+                              {unit}
+                            </option>
+                          ))}
+                        </select>
+                        {hasAttemptedSubmit && validationErrors.uom && (
+                          <p className="text-[11px] text-rose-600 mt-1">{validationErrors.uom}</p>
+                        )}
+                      </div>
+
+                      <div>
+                        <label htmlFor="minEnquiryQuantity" className="block text-xs font-semibold text-slate-700 mb-1">
+                          Min. Enquiry Qty ({formData.uom || 'Unit'}) <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          id="minEnquiryQuantity"
+                          type="number"
+                          min="1"
+                          step="any"
+                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.minEnquiryQuantity ? 'has-error' : ''}`}
+                          placeholder="e.g. 5"
+                          value={formData.minEnquiryQuantity}
+                          onChange={(e) => updateField('minEnquiryQuantity', e.target.value)}
+                          aria-invalid={Boolean(hasAttemptedSubmit && validationErrors.minEnquiryQuantity)}
+                        />
+                        {hasAttemptedSubmit && validationErrors.minEnquiryQuantity && (
+                          <p className="text-[11px] text-rose-600 mt-1">{validationErrors.minEnquiryQuantity}</p>
+                        )}
+                      </div>
+
+                      <div>
+                        <label htmlFor="maxEnquiryQuantity" className="block text-xs font-semibold text-slate-700 mb-1">
+                          Max. Enquiry Qty ({formData.uom || 'Unit'}) <span className="text-slate-400 font-normal">(Cap)</span>
+                        </label>
+                        <input
+                          id="maxEnquiryQuantity"
+                          type="number"
+                          min="1"
+                          step="any"
+                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.maxEnquiryQuantity ? 'has-error' : ''}`}
+                          placeholder="e.g. 100"
+                          value={formData.maxEnquiryQuantity}
+                          onChange={(e) => updateField('maxEnquiryQuantity', e.target.value)}
+                          aria-invalid={Boolean(hasAttemptedSubmit && validationErrors.maxEnquiryQuantity)}
+                        />
+                        {hasAttemptedSubmit && validationErrors.maxEnquiryQuantity && (
+                          <p className="text-[11px] text-rose-600 mt-1">{validationErrors.maxEnquiryQuantity}</p>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Row 4: Short Description & Compact Primary + Gallery Image Upload */}
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-start">
+                      <div className="md:col-span-7">
                         <div className="flex items-center justify-between mb-1">
                           <label htmlFor="shortDescription" className="text-xs font-semibold text-slate-700">
                             Short Description <span className="text-rose-500">*</span>
                           </label>
                           <span
-                            className={`text-xs font-mono font-medium ${formData.shortDescription.length > 150 ? 'text-rose-600 font-bold' : 'text-slate-400'
-                              }`}
+                            className={`text-[11px] font-mono ${formData.shortDescription.length > 150 ? 'text-rose-600 font-bold' : 'text-slate-400'}`}
                           >
-                            {formData.shortDescription.length} / 150 characters
+                            {formData.shortDescription.length} / 150
                           </span>
                         </div>
                         <textarea
                           id="shortDescription"
-                          rows={3}
-                          className={`b2b-input resize-none ${hasAttemptedSubmit && validationErrors.shortDescription ? 'has-error' : ''
-                            }`}
-                          placeholder="Provide a concise summary highlighting purity, molecular weight, or industrial end uses..."
+                          rows={4}
+                          className={`b2b-input resize-none ${hasAttemptedSubmit && validationErrors.shortDescription ? 'has-error' : ''}`}
+                          placeholder="Concise summary highlighting purity, specs, or industrial end uses..."
                           value={formData.shortDescription}
                           onChange={(e) => updateField('shortDescription', e.target.value)}
                           maxLength={160}
+                          aria-invalid={Boolean(hasAttemptedSubmit && validationErrors.shortDescription)}
                         />
                         {hasAttemptedSubmit && validationErrors.shortDescription && (
-                          <p className="text-xs text-rose-600 mt-1">{validationErrors.shortDescription}</p>
+                          <p className="text-[11px] text-rose-600 mt-1">{validationErrors.shortDescription}</p>
                         )}
                       </div>
 
-                      {/* Product Image Upload with Drag & Drop */}
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          Product Primary Image <span className="text-rose-500">*</span>
+                      <div className="md:col-span-5 space-y-2">
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Product Image <span className="text-rose-500">*</span>
                         </label>
 
                         {!formData.primaryImage ? (
@@ -2015,14 +2144,13 @@ export default function AdminAddProduct({ initialTab }) {
                                 handleImageFileSelect(e.dataTransfer.files[0]);
                               }
                             }}
-                            className={`b2b-dropzone ${isDraggingImage ? 'active' : ''} ${hasAttemptedSubmit && validationErrors.primaryImage ? 'border-rose-400 bg-rose-50/50' : ''
-                              }`}
+                            className={`border border-dashed rounded-lg p-3 text-center transition-colors ${isDraggingImage ? 'border-[#0E7C86] bg-teal-50/50' : 'border-slate-300 bg-slate-50/60'} ${hasAttemptedSubmit && validationErrors.primaryImage ? 'border-rose-400 bg-rose-50/50' : ''}`}
                           >
-                            <UploadCloud className="w-8 h-8 text-[#0E7C86] mb-2" />
-                            <p className="text-sm font-semibold text-[#0F2A47]">
-                              Drag & drop product photo or{' '}
-                              <label className="text-[#0E7C86] underline cursor-pointer hover:text-teal-700">
-                                browse files
+                            <UploadCloud className="w-5 h-5 text-[#0E7C86] mx-auto mb-1" />
+                            <p className="text-xs font-medium text-slate-700">
+                              Drop photo or{' '}
+                              <label className="text-[#0E7C86] underline cursor-pointer hover:text-teal-700 font-semibold">
+                                browse
                                 <input
                                   type="file"
                                   accept="image/png, image/jpeg, image/webp"
@@ -2031,220 +2159,111 @@ export default function AdminAddProduct({ initialTab }) {
                                 />
                               </label>
                             </p>
-                            <p className="text-xs text-slate-400 mt-1">Accepts JPG, PNG, WebP (Max 5MB)</p>
+                            <p className="text-[10.5px] text-slate-400 mt-0.5">JPG, PNG, WebP (Max 5MB)</p>
                           </div>
                         ) : (
-                          <div className="flex items-center gap-4 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                          <div className="flex items-center gap-2.5 p-2 bg-slate-50 border border-slate-200 rounded-lg">
                             <img
                               src={formData.primaryImage.url}
                               alt="Product preview"
-                              className="w-16 h-16 object-cover rounded-md border border-slate-200 shadow-2xs"
+                              className="w-12 h-12 object-cover rounded border border-slate-200 flex-shrink-0"
                             />
                             <div className="flex-1 min-w-0">
-                              <p className="text-sm font-semibold text-slate-800 truncate">
-                                {formData.primaryImage.name}
-                              </p>
-                              <p className="text-xs text-slate-400">{formData.primaryImage.size}</p>
-                              <span className="inline-block mt-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                                Primary Image Loaded
-                              </span>
+                              <p className="text-xs font-semibold text-slate-800 truncate">{formData.primaryImage.name}</p>
+                              <p className="text-[10.5px] text-slate-400">{formData.primaryImage.size}</p>
                             </div>
                             <button
                               type="button"
                               onClick={() => updateField('primaryImage', null)}
-                              className="p-2 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-md transition-colors"
+                              className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded transition-colors"
                               aria-label="Remove image"
                             >
-                              <Trash2 className="w-4 h-4" />
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         )}
                         {hasAttemptedSubmit && validationErrors.primaryImage && (
-                          <p className="text-xs text-rose-600 mt-1">{validationErrors.primaryImage}</p>
+                          <p className="text-[11px] text-rose-600">{validationErrors.primaryImage}</p>
                         )}
 
-                        {/* Additional Gallery Images */}
-                        <div className="mt-3">
-                          <label className="block text-xs font-semibold text-slate-600 mb-1">
-                            Additional Gallery Images <span className="text-slate-400 font-normal">(Optional)</span>
-                          </label>
-                          <div className="flex flex-wrap items-center gap-2.5">
-                            {formData.additionalImages.map((img, idx) => (
-                              <div
-                                key={idx}
-                                className="relative group w-14 h-14 rounded border border-slate-200 overflow-hidden shadow-2xs"
+                        {/* Compact Additional Gallery Strip */}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <span className="text-[11px] text-slate-500 mr-1">Gallery:</span>
+                          {formData.additionalImages.map((img, idx) => (
+                            <div
+                              key={idx}
+                              className="relative group w-8 h-8 rounded border border-slate-200 overflow-hidden"
+                            >
+                              <img src={img.url} alt={img.name} className="w-full h-full object-cover" />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    additionalImages: prev.additionalImages.filter((_, i) => i !== idx)
+                                  }))
+                                }
+                                className="absolute inset-0 bg-slate-900/60 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                                aria-label="Remove gallery image"
                               >
-                                <img src={img.url} alt={img.name} className="w-full h-full object-cover" />
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setFormData((prev) => ({
-                                      ...prev,
-                                      additionalImages: prev.additionalImages.filter((_, i) => i !== idx)
-                                    }))
-                                  }
-                                  className="absolute inset-0 bg-slate-900/60 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            ))}
-                            <label className="w-14 h-14 border border-dashed border-slate-300 rounded flex flex-col items-center justify-center text-slate-400 hover:text-[#0E7C86] hover:border-[#0E7C86] hover:bg-teal-50/50 cursor-pointer transition-colors">
-                              <Plus className="w-4 h-4" />
-                              <span className="text-[9px] font-semibold mt-0.5">Add</span>
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ))}
+                          <label className="w-8 h-8 border border-dashed border-slate-300 rounded flex items-center justify-center text-slate-400 hover:text-[#0E7C86] hover:border-[#0E7C86] cursor-pointer transition-colors" title="Add gallery photo">
+                            <Plus className="w-3.5 h-3.5" />
+                            <input
+                              type="file"
+                              accept="image/png, image/jpeg, image/webp"
+                              className="hidden"
+                              onChange={(e) => handleAdditionalImageSelect(e.target.files[0])}
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Row 5: Sourcing Channels & Enquiry Window (Inline Divider inside Same Block) */}
+                    <div className="pt-3 border-t border-slate-100 space-y-3.5">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-semibold text-slate-700 mr-3">
+                            Sourcing Channels <span className="text-rose-500">*</span>
+                          </span>
+                          <div className="inline-flex flex-wrap items-center gap-4 mt-1 sm:mt-0">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer text-xs font-medium text-slate-800">
                               <input
-                                type="file"
-                                accept="image/png, image/jpeg, image/webp"
-                                className="hidden"
-                                onChange={(e) => handleAdditionalImageSelect(e.target.files[0])}
+                                type="checkbox"
+                                checked={formData.sourcingOptions.includes('Domestic')}
+                                onChange={() => toggleSourcingOption('Domestic')}
+                                className="w-3.5 h-3.5 text-[#0E7C86] rounded border-slate-300 focus:ring-[#0E7C86]"
                               />
+                              <span>Domestic (India)</span>
+                            </label>
+
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer text-xs font-medium text-slate-800">
+                              <input
+                                type="checkbox"
+                                checked={formData.sourcingOptions.includes('Import')}
+                                onChange={() => toggleSourcingOption('Import')}
+                                className="w-3.5 h-3.5 text-[#0E7C86] rounded border-slate-300 focus:ring-[#0E7C86]"
+                              />
+                              <span>Import (International)</span>
                             </label>
                           </div>
+                          {hasAttemptedSubmit && validationErrors.sourcingOptions && (
+                            <p className="text-[11px] text-rose-600 mt-1">{validationErrors.sourcingOptions}</p>
+                          )}
                         </div>
-                      </div>
-                    </div>
-                  </section>
-
-
-
-                  {/* 3. Quantity and Units Card */}
-                  <section className="b2b-card p-6" aria-labelledby="section-quantities">
-                    <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
-                      <div>
-                        <h2 id="section-quantities" className="text-base font-bold text-[#0F2A47]">
-                          3. Quantity and Units
-                        </h2>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Define allowable enquiry thresholds per MSME buyer.
-                        </p>
-                      </div>
-                      <span className="px-2.5 py-1 text-[11px] font-semibold bg-slate-100 text-slate-600 rounded">
-                        Step 3 of 6
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      {/* Unit of Measure */}
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Unit of Measure (UOM) <span className="text-rose-500">*</span>
-                        </label>
-                        <div className="flex rounded-md border border-slate-200 p-1 bg-slate-50">
-                          {['MT', 'kg'].map((unit) => (
-                            <button
-                              key={unit}
-                              type="button"
-                              onClick={() => updateField('uom', unit)}
-                              className={`flex-1 py-1.5 text-xs font-bold rounded transition-colors ${formData.uom === unit
-                                ? 'bg-[#0E7C86] text-white shadow-2xs'
-                                : 'text-slate-600 hover:text-slate-900'
-                                }`}
-                            >
-                              {unit}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* Minimum Enquiry Quantity */}
-                      <div>
-                        <label htmlFor="minEnquiryQuantity" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Min. Enquiry Qty ({formData.uom}) <span className="text-rose-500">*</span>
-                        </label>
-                        <input
-                          id="minEnquiryQuantity"
-                          type="number"
-                          min="1"
-                          step="any"
-                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.minEnquiryQuantity ? 'has-error' : ''
-                            }`}
-                          placeholder="e.g. 5"
-                          value={formData.minEnquiryQuantity}
-                          onChange={(e) => updateField('minEnquiryQuantity', e.target.value)}
-                        />
-                        {hasAttemptedSubmit && validationErrors.minEnquiryQuantity && (
-                          <p className="text-xs text-rose-600 mt-1">{validationErrors.minEnquiryQuantity}</p>
-                        )}
-                      </div>
-
-                      {/* Maximum Enquiry Quantity */}
-                      <div>
-                        <label htmlFor="maxEnquiryQuantity" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Max. Enquiry Qty ({formData.uom}) <span className="text-slate-400 font-normal">(Cap)</span>
-                        </label>
-                        <input
-                          id="maxEnquiryQuantity"
-                          type="number"
-                          min="1"
-                          step="any"
-                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.maxEnquiryQuantity ? 'has-error' : ''
-                            }`}
-                          placeholder="e.g. 100"
-                          value={formData.maxEnquiryQuantity}
-                          onChange={(e) => updateField('maxEnquiryQuantity', e.target.value)}
-                        />
-                        {hasAttemptedSubmit && validationErrors.maxEnquiryQuantity && (
-                          <p className="text-xs text-rose-600 mt-1">{validationErrors.maxEnquiryQuantity}</p>
-                        )}
-                      </div>
-                    </div>
-                  </section>
-
-                  {/* 4. Sourcing Card */}
-                  <section className="b2b-card p-6" aria-labelledby="section-sourcing">
-                    <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
-                      <div>
-                        <h2 id="section-sourcing" className="text-base font-bold text-[#0F2A47]">
-                          4. Sourcing & Origin Channels
-                        </h2>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Specify origin options and logistics delivery timelines.
-                        </p>
-                      </div>
-                      <span className="px-2.5 py-1 text-[11px] font-semibold bg-slate-100 text-slate-600 rounded">
-                        Step 4 of 6
-                      </span>
-                    </div>
-
-                    <div className="space-y-4">
-                      {/* Checkboxes: Domestic vs Import */}
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-2">
-                          Sourcing Options <span className="text-rose-500">*</span>
-                        </label>
-                        <div className="flex flex-wrap items-center gap-6">
-                          <label className="inline-flex items-center gap-2 cursor-pointer text-sm font-medium text-slate-800">
-                            <input
-                              type="checkbox"
-                              checked={formData.sourcingOptions.includes('Domestic')}
-                              onChange={() => toggleSourcingOption('Domestic')}
-                              className="w-4 h-4 text-[#0E7C86] rounded border-slate-300 focus:ring-[#0E7C86]"
-                            />
-                            <span>Domestic (India)</span>
-                          </label>
-
-                          <label className="inline-flex items-center gap-2 cursor-pointer text-sm font-medium text-slate-800">
-                            <input
-                              type="checkbox"
-                              checked={formData.sourcingOptions.includes('Import')}
-                              onChange={() => toggleSourcingOption('Import')}
-                              className="w-4 h-4 text-[#0E7C86] rounded border-slate-300 focus:ring-[#0E7C86]"
-                            />
-                            <span>Import (International Supply)</span>
-                          </label>
-                        </div>
-                        {hasAttemptedSubmit && validationErrors.sourcingOptions && (
-                          <p className="text-xs text-rose-600 mt-1">{validationErrors.sourcingOptions}</p>
-                        )}
                       </div>
 
                       {/* Conditional Allowed Import Origins */}
                       {formData.sourcingOptions.includes('Import') && (
-                        <div className="p-4 bg-teal-50/40 rounded-lg border border-teal-200 animate-fade-in">
-                          <label className="block text-xs font-semibold text-[#0F2A47] mb-1.5">
-                            Allowed Import Origins <span className="text-slate-400 font-normal">(Select all approved origins)</span>
+                        <div className="p-2.5 bg-teal-50/40 rounded-md border border-teal-200">
+                          <label className="block text-[11px] font-semibold text-[#0F2A47] mb-1.5">
+                            Allowed Import Origins <span className="text-slate-400 font-normal">(Optional)</span>
                           </label>
-                          <div className="flex flex-wrap gap-2">
+                          <div className="flex flex-wrap gap-1.5">
                             {IMPORT_COUNTRIES.map((country) => {
                               const isSelected = formData.allowedImportOrigins.includes(country);
                               return (
@@ -2252,8 +2271,8 @@ export default function AdminAddProduct({ initialTab }) {
                                   key={country}
                                   type="button"
                                   onClick={() => toggleImportOrigin(country)}
-                                  className={`px-2.5 py-1 text-xs rounded-full border transition-all ${isSelected
-                                    ? 'bg-[#0E7C86] text-white border-[#0E7C86] shadow-2xs'
+                                  className={`px-2 py-0.5 text-[11px] rounded-full border transition-all ${isSelected
+                                    ? 'bg-[#0E7C86] text-white border-[#0E7C86]'
                                     : 'bg-white text-slate-700 border-slate-300 hover:border-slate-400'
                                     }`}
                                 >
@@ -2266,467 +2285,93 @@ export default function AdminAddProduct({ initialTab }) {
                         </div>
                       )}
 
-                      {/* Default delivery window */}
-                      <div>
-                        <label htmlFor="defaultDeliveryWindow" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Default Delivery Window
-                        </label>
-                        <input
-                          id="defaultDeliveryWindow"
-                          type="text"
-                          className="b2b-input"
-                          placeholder="e.g. 7 - 10 working days from order confirmation (Ex-Warehouse / Port)"
-                          value={formData.defaultDeliveryWindow}
-                          onChange={(e) => updateField('defaultDeliveryWindow', e.target.value)}
-                        />
+                      {/* Status & Enquiry Dates */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                        <div>
+                          <label htmlFor="opportunityStatus" className="block text-xs font-semibold text-slate-700 mb-1">
+                            Opportunity Status <span className="text-rose-500">*</span>
+                          </label>
+                          <select
+                            id="opportunityStatus"
+                            className="b2b-input font-medium"
+                            value={formData.opportunityStatus}
+                            onChange={(e) => updateField('opportunityStatus', e.target.value)}
+                          >
+                            <option value="Upcoming">Upcoming</option>
+                            <option value="Open for Enquiries">Open for Enquiries</option>
+                            <option value="Closing Soon">Closing Soon</option>
+                            <option value="Closed">Closed</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label htmlFor="enquiryOpeningDate" className="block text-xs font-semibold text-slate-700 mb-1">
+                            Opening Date <span className="text-slate-400 font-normal">(Optional)</span>
+                          </label>
+                          <input
+                            id="enquiryOpeningDate"
+                            type="date"
+                            className="b2b-input"
+                            value={formData.enquiryOpeningDate}
+                            onChange={(e) => updateField('enquiryOpeningDate', e.target.value)}
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="enquiryClosingDate" className="block text-xs font-semibold text-slate-700 mb-1">
+                            Enquiry Closing Date <span className="text-rose-500">*</span>
+                          </label>
+                          <input
+                            id="enquiryClosingDate"
+                            type="date"
+                            className={`b2b-input ${hasAttemptedSubmit && validationErrors.enquiryClosingDate ? 'has-error' : ''}`}
+                            value={formData.enquiryClosingDate}
+                            onChange={(e) => updateField('enquiryClosingDate', e.target.value)}
+                            aria-invalid={Boolean(hasAttemptedSubmit && validationErrors.enquiryClosingDate)}
+                          />
+                          {hasAttemptedSubmit && validationErrors.enquiryClosingDate && (
+                            <p className="text-[11px] text-rose-600 mt-1">{validationErrors.enquiryClosingDate}</p>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </section>
 
-                  {/* 5. Enquiry Window Card */}
-                  <section className="b2b-card p-6" aria-labelledby="section-window">
-                    <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
-                      <div>
-                        <h2 id="section-window" className="text-base font-bold text-[#0F2A47]">
-                          5. Collective Buy Enquiry Window
-                        </h2>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Set active bidding lifecycle and status for this procurement round.
-                        </p>
-                      </div>
+                    {/* Footer Actions inside Single Block */}
+                    <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={handleCancelClick}
+                        className="b2b-btn-secondary w-full sm:w-auto"
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                        <span>Cancel</span>
+                      </button>
 
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      {/* Status Selection */}
-                      <div>
-                        <label htmlFor="opportunityStatus" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Opportunity Status <span className="text-rose-500">*</span>
-                        </label>
-                        <select
-                          id="opportunityStatus"
-                          className="b2b-input font-medium"
-                          value={formData.opportunityStatus}
-                          onChange={(e) => updateField('opportunityStatus', e.target.value)}
+                      <div className="flex items-center gap-2.5 w-full sm:w-auto">
+                        <button
+                          type="button"
+                          onClick={handleSaveDraft}
+                          disabled={isSubmitting}
+                          className="b2b-btn-secondary flex-1 sm:flex-initial"
                         >
-                          <option value="Upcoming">Upcoming</option>
-                          <option value="Open for Enquiries">Open for Enquiries</option>
-                          <option value="Closing Soon">Closing Soon</option>
-                          <option value="Closed">Closed</option>
-                        </select>
-                      </div>
+                          Save Draft
+                        </button>
 
-                      {/* Opening Date */}
-                      <div>
-                        <label htmlFor="enquiryOpeningDate" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Opening Date <span className="text-slate-400 font-normal">(Optional)</span>
-                        </label>
-                        <input
-                          id="enquiryOpeningDate"
-                          type="date"
-                          className="b2b-input"
-                          value={formData.enquiryOpeningDate}
-                          onChange={(e) => updateField('enquiryOpeningDate', e.target.value)}
-                        />
-                      </div>
-
-                      {/* Closing Date */}
-                      <div>
-                        <label htmlFor="enquiryClosingDate" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Enquiry Closing Date <span className="text-rose-500">*</span>
-                        </label>
-                        <input
-                          id="enquiryClosingDate"
-                          type="date"
-                          className={`b2b-input ${hasAttemptedSubmit && validationErrors.enquiryClosingDate ? 'has-error' : ''
-                            }`}
-                          value={formData.enquiryClosingDate}
-                          onChange={(e) => updateField('enquiryClosingDate', e.target.value)}
-                        />
-                        {hasAttemptedSubmit && validationErrors.enquiryClosingDate && (
-                          <p className="text-xs text-rose-600 mt-1">{validationErrors.enquiryClosingDate}</p>
-                        )}
-                      </div>
-                    </div>
-                  </section>
-
-                  {/* 6. Public Display and Visibility Card */}
-                  {/* <section className="b2b-card p-6" aria-labelledby="section-visibility">
-                    <div className="pb-4 border-b border-slate-100 mb-5">
-                      <h2 id="section-visibility" className="text-base font-bold text-[#0F2A47]">
-                        6. Public Display & Visibility Rules
-                      </h2>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Configure transparency, aggregator displays, and targeted supplier access.
-                      </p>
-                    </div>
-
-                    <div className="space-y-4">
-      
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  
-                        <label className="b2b-toggle-wrapper justify-between p-3 rounded-lg border border-slate-200 hover:bg-slate-50">
-                          <span className="text-xs font-semibold text-slate-800">
-                            Show on Homepage
-                            <span className="block text-[11px] font-normal text-slate-400">
-                              Promote on collective buy showcase
-                            </span>
-                          </span>
-                          <div className="b2b-toggle ml-3">
-                            <input
-                              type="checkbox"
-                              checked={formData.showOnHomepage}
-                              onChange={(e) => updateField('showOnHomepage', e.target.checked)}
-                            />
-                            <span className="b2b-toggle-slider"></span>
-                          </div>
-                        </label>
-
-                   
-                        <label className="b2b-toggle-wrapper justify-between p-3 rounded-lg border border-slate-200 hover:bg-slate-50">
-                          <span className="text-xs font-semibold text-slate-800">
-                            Show Enquiry Count Publicly
-                            <span className="block text-[11px] font-normal text-slate-400">
-                              Display total buyers participating
-                            </span>
-                          </span>
-                          <div className="b2b-toggle ml-3">
-                            <input
-                              type="checkbox"
-                              checked={formData.showEnquiryCountPublicly}
-                              onChange={(e) => updateField('showEnquiryCountPublicly', e.target.checked)}
-                            />
-                            <span className="b2b-toggle-slider"></span>
-                          </div>
-                        </label>
-
-                     
-                        <label className="b2b-toggle-wrapper justify-between p-3 rounded-lg border border-slate-200 hover:bg-slate-50">
-                          <span className="text-xs font-semibold text-slate-800">
-                            Show Aggregate Demand Publicly
-                            <span className="block text-[11px] font-normal text-slate-400">
-                              Show live cumulative MT booked
-                            </span>
-                          </span>
-                          <div className="b2b-toggle ml-3">
-                            <input
-                              type="checkbox"
-                              checked={formData.showAggregateDemandPublicly}
-                              onChange={(e) => updateField('showAggregateDemandPublicly', e.target.checked)}
-                            />
-                            <span className="b2b-toggle-slider"></span>
-                          </div>
-                        </label>
-
-                   
-                        <label className="b2b-toggle-wrapper justify-between p-3 rounded-lg border border-slate-200 hover:bg-slate-50">
-                          <span className="text-xs font-semibold text-slate-800">
-                            Show to Suppliers for Quotation
-                            <span className="block text-[11px] font-normal text-slate-400">
-                              Allow manufacturers to place counter-offers
-                            </span>
-                          </span>
-                          <div className="b2b-toggle ml-3">
-                            <input
-                              type="checkbox"
-                              checked={formData.showToSuppliers}
-                              onChange={(e) => updateField('showToSuppliers', e.target.checked)}
-                            />
-                            <span className="b2b-toggle-slider"></span>
-                          </div>
-                        </label>
-                      </div>
-
-             
-                      <div className="pt-2 grid grid-cols-1 sm:grid-cols-3 gap-4">
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                            Eligible Suppliers for RFQ Broadcast <span className="text-slate-400 font-normal">(Optional)</span>
-                          </label>
-                          <div className="flex flex-wrap gap-1.5 p-2 bg-slate-50 rounded-lg border border-slate-200">
-                            {AVAILABLE_SUPPLIERS.map((supplier) => {
-                              const isSelected = formData.eligibleSuppliers.includes(supplier);
-                              return (
-                                <button
-                                  key={supplier}
-                                  type="button"
-                                  onClick={() => toggleSupplier(supplier)}
-                                  className={`text-[11px] px-2.5 py-1 rounded border transition-colors ${isSelected
-                                    ? 'bg-[#0F2A47] text-white border-[#0F2A47]'
-                                    : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
-                                    }`}
-                                >
-                                  {isSelected ? '✓ ' : '+ '}
-                                  {supplier}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-
-                        <div>
-                          <label htmlFor="displayOrder" className="block text-xs font-semibold text-slate-700 mb-1">
-                            Display Priority / Sort Order
-                          </label>
-                          <input
-                            id="displayOrder"
-                            type="number"
-                            min="1"
-                            className="b2b-input"
-                            value={formData.displayOrder}
-                            onChange={(e) => updateField('displayOrder', parseInt(e.target.value, 10) || 1)}
-                          />
-                          <p className="text-[11px] text-slate-400 mt-1">Lower numbers appear first on the public catalogue.</p>
-                        </div>
-                      </div>
-                    </div>
-                  </section> */}
-
-                  {/* 7. Commercial & Platform Fee Settings Card (Compulsory Admin Setup) */}
-                  <section
-                    className="b2b-card p-6 border-l-4 border-l-[#0E7C86] bg-gradient-to-br from-white to-slate-50/50"
-                    aria-labelledby="section-commercial"
-                  >
-                    <div className="flex items-center justify-between pb-3 border-b border-slate-200/80 mb-4">
-                      <div className="flex items-center gap-2">
-                        <div className="w-7 h-7 rounded-full bg-teal-100 flex items-center justify-center text-[#0E7C86]">
-                          <Lock className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h2 id="section-commercial" className="text-sm font-bold text-[#0F2A47]">
-                            6. Commercial & Platform Fee Settings
-                          </h2>
-                          <span className="text-[11px] font-semibold text-teal-800 bg-teal-100 px-2 py-0.5 rounded">
-                            Compulsory • Internal Admin Setup
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <p className="text-xs text-slate-500 italic mb-4">
-                      * Platform Fee is compulsory for active sourcing fulfillment channels. Applied to calculate net margins during supplier offer matching.
-                    </p>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      {formData.sourcingOptions.includes('Domestic') && (
-                        <div>
-                          <label
-                            htmlFor="successFeeDomesticPercent"
-                            className="block text-xs font-semibold text-slate-700 mb-1"
-                          >
-                            Platform Fee % (Domestic Fulfillment) <span className="text-rose-500">*</span>
-                          </label>
-                          <div className="relative">
-                            <input
-                              id="successFeeDomesticPercent"
-                              type="number"
-                              step="0.01"
-                              min="0.01"
-                              placeholder="e.g. 1.00"
-                              className={`b2b-input pr-8 ${hasAttemptedSubmit && validationErrors.successFeeDomesticPercent ? 'has-error' : ''}`}
-                              value={formData.successFeeDomesticPercent}
-                              onChange={(e) => updateField('successFeeDomesticPercent', e.target.value)}
-                            />
-                            <span className="absolute right-3 top-3 text-slate-400 text-xs font-bold">%</span>
-                          </div>
-                          {hasAttemptedSubmit && validationErrors.successFeeDomesticPercent && (
-                            <p className="text-xs text-rose-600 mt-1">{validationErrors.successFeeDomesticPercent}</p>
+                        <button
+                          type="submit"
+                          disabled={isSubmitting}
+                          className="b2b-btn-primary flex-1 sm:flex-initial"
+                        >
+                          {isSubmitting ? (
+                            <span className="inline-block animate-spin mr-1">⌛</span>
+                          ) : (
+                            <Check className="w-4 h-4" />
                           )}
-                        </div>
-                      )}
-
-                      {formData.sourcingOptions.includes('Import') && (
-                        <div>
-                          <label
-                            htmlFor="successFeeImportPercent"
-                            className="block text-xs font-semibold text-slate-700 mb-1"
-                          >
-                            Platform Fee % (Import High Seas / Direct) <span className="text-rose-500">*</span>
-                          </label>
-                          <div className="relative">
-                            <input
-                              id="successFeeImportPercent"
-                              type="number"
-                              step="0.01"
-                              min="0.01"
-                              placeholder="e.g. 1.50"
-                              className={`b2b-input pr-8 ${hasAttemptedSubmit && validationErrors.successFeeImportPercent ? 'has-error' : ''}`}
-                              value={formData.successFeeImportPercent}
-                              onChange={(e) => updateField('successFeeImportPercent', e.target.value)}
-                            />
-                            <span className="absolute right-3 top-3 text-slate-400 text-xs font-bold">%</span>
-                          </div>
-                          {hasAttemptedSubmit && validationErrors.successFeeImportPercent && (
-                            <p className="text-xs text-rose-600 mt-1">{validationErrors.successFeeImportPercent}</p>
-                          )}
-                        </div>
-                      )}
-
-                      <div className={formData.sourcingOptions.length === 1 ? 'sm:col-span-2' : ''}>
-                        <label htmlFor="feeNotes" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Fee Terms & Commission Notes
-                        </label>
-                        <textarea
-                          id="feeNotes"
-                          rows={2}
-                          className="b2b-input text-xs resize-none"
-                          placeholder="e.g. Rate negotiated with supplier master agreement; invoiced net-15 post delivery."
-                          value={formData.feeNotes}
-                          onChange={(e) => updateField('feeNotes', e.target.value)}
-                        />
-                      </div>
-
-                      <div className="sm:col-span-2">
-                        <label htmlFor="internalNotes" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Internal Sourcing Desk Notes
-                        </label>
-                        <textarea
-                          id="internalNotes"
-                          rows={2}
-                          className="b2b-input text-xs resize-none"
-                          placeholder="Internal allocation details, factory contacts, or payment credit lines..."
-                          value={formData.internalNotes}
-                          onChange={(e) => updateField('internalNotes', e.target.value)}
-                        />
+                          <span>Publish Product</span>
+                        </button>
                       </div>
                     </div>
-                  </section>
-
-                  {/* 8. SEO Card (Accordion, Collapsed by default) */}
-                  {/* <section className="b2b-card overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setSeoOpen(!seoOpen)}
-                      className="w-full p-5 flex items-center justify-between text-left hover:bg-slate-50 transition-colors"
-                      aria-expanded={seoOpen}
-                    >
-                      <div>
-                        <h2 className="text-sm font-bold text-[#0F2A47] flex items-center gap-2">
-                          <Globe className="w-4 h-4 text-slate-500" />
-                          <span>8. Search Engine Optimization (SEO) Metadata</span>
-                        </h2>
-                        <p className="text-xs text-slate-400 mt-0.5">
-                          Customize meta title and description for search engines.
-                        </p>
-                      </div>
-                      {seoOpen ? (
-                        <ChevronUp className="w-5 h-5 text-slate-400" />
-                      ) : (
-                        <ChevronDown className="w-5 h-5 text-slate-400" />
-                      )}
-                    </button>
-
-                    {seoOpen && (
-                      <div className="p-6 pt-0 border-t border-slate-100 space-y-4 animate-fade-in">
-                        <div>
-                          <label htmlFor="seoTitle" className="block text-xs font-semibold text-slate-700 mb-1">
-                            SEO Page Title
-                          </label>
-                          <input
-                            id="seoTitle"
-                            type="text"
-                            className="b2b-input"
-                            placeholder="e.g. Buy Virgin PVC Resin K67 Bulk - Synergy5M Collective Buy"
-                            value={formData.seoTitle}
-                            onChange={(e) => updateField('seoTitle', e.target.value)}
-                          />
-                        </div>
-
-                        <div>
-                          <label htmlFor="seoDescription" className="block text-xs font-semibold text-slate-700 mb-1">
-                            SEO Meta Description
-                          </label>
-                          <textarea
-                            id="seoDescription"
-                            rows={2}
-                            className="b2b-input text-xs resize-none"
-                            placeholder="Compelling 160-character description for Google search snippets..."
-                            value={formData.seoDescription}
-                            onChange={(e) => updateField('seoDescription', e.target.value)}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </section> */}
-
-                  {/* Bottom Action Buttons */}
-                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 pb-8">
-                    <button
-                      type="button"
-                      onClick={handleCancelClick}
-                      className="b2b-btn-secondary w-full sm:w-auto"
-                    >
-                      <ArrowLeft className="w-4 h-4" />
-                      <span>Cancel</span>
-                    </button>
-
-                    <div className="flex items-center gap-3 w-full sm:w-auto">
-                      <button
-                        type="button"
-                        onClick={handleSaveDraft}
-                        disabled={isSubmitting}
-                        className="b2b-btn-secondary flex-1 sm:flex-initial"
-                      >
-                        Save as Draft
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={handlePublish}
-                        disabled={!isValid || isSubmitting}
-                        className="b2b-btn-primary flex-1 sm:flex-initial"
-                      >
-                        {isSubmitting ? (
-                          <span className="inline-block animate-spin mr-1">⌛</span>
-                        ) : (
-                          <Check className="w-4 h-4" />
-                        )}
-                        <span>Publish Product</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Developer Preview Collapsible Box */}
-                  {/* <div className="border border-slate-200 rounded-lg bg-slate-900 text-slate-200 overflow-hidden mt-6">
-                    <button
-                      type="button"
-                      onClick={() => setDevJsonOpen(!devJsonOpen)}
-                      className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-slate-800 transition-colors"
-                    >
-                      <div className="flex items-center gap-2">
-                        <Code className="w-4 h-4 text-teal-400" />
-                        <span className="text-xs font-mono font-semibold text-teal-300">
-                          Data Structure Preview
-                        </span>
-                      </div>
-                      {devJsonOpen ? (
-                        <ChevronUp className="w-4 h-4 text-slate-400" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4 text-slate-400" />
-                      )}
-                    </button>
-
-                    {devJsonOpen && (
-                      <div className="p-4 border-t border-slate-800 bg-[#0A131F]">
-                        <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800">
-                          <span className="text-[11px] text-slate-400">
-                            Product record structure:
-                          </span>
-                          <button
-                            type="button"
-                            onClick={handleCopyJson}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono rounded bg-slate-800 hover:bg-slate-700 text-teal-300 transition-colors"
-                          >
-                            {jsonCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                            <span>{jsonCopied ? 'Copied' : 'Copy JSON'}</span>
-                          </button>
-                        </div>
-                        <pre className="text-xs font-mono text-emerald-400 overflow-x-auto p-2 bg-black/40 rounded b2b-custom-scrollbar max-h-72">
-                          {JSON.stringify(formattedPayload, null, 2)}
-                        </pre>
-                      </div>
-                    )}
-                  </div> */}
+                  </form>
                 </div>
 
                 {/* Right Column: Sticky Live Preview Panel (~30%) */}

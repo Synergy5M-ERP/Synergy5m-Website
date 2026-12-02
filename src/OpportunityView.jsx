@@ -28,7 +28,7 @@ import {
   FileCheck,
   FileText,
   Award,
-  AppWindowMacIcon
+  ShieldCheck
 } from 'lucide-react';
 import './AdminAddProduct.css';
 
@@ -297,7 +297,7 @@ export default function OpportunityView() {
             {!sidebarCollapsed ? (
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-8 h-8 rounded-lg bg-[#0E7C86] flex items-center justify-center text-white font-bold text-sm shadow-sm flex-shrink-0">
-                  S5
+                  A
                 </div>
                 <div className="min-w-0">
                   <span className="font-bold text-sm tracking-tight text-white block truncate">Synergy5M</span>
@@ -314,7 +314,7 @@ export default function OpportunityView() {
                 title="Expand sidebar"
                 aria-label="Expand sidebar"
               >
-                S5
+                A
               </button>
             )}
 
@@ -479,7 +479,7 @@ export default function OpportunityView() {
                 title="Admin Panel"
               >
                 <div className={`flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-3'}`}>
-                  <AppWindowMacIcon className="w-4 h-4 text-orange-400 flex-shrink-0" />
+                  <ShieldCheck className="w-4 h-4 text-orange-400 flex-shrink-0" />
                   {!sidebarCollapsed && <span>Admin Panel</span>}
                 </div>
                 {!sidebarCollapsed && (

@@ -271,7 +271,7 @@ export default function AdminPanel() {
         <GlobalStyle />
         <div className="ap-login-page" style={styles.loginPage}>
           <div className="ap-login-brand" style={styles.loginBrandPanel}>
-            <div style={styles.brandMark}>S5</div>
+            <div style={styles.brandMark}>A</div>
             <h1 style={styles.brandTitle}>Synergy 5M</h1>
             <p style={styles.brandTagline}>Review incoming ERP trial requests and trade enquiries.</p>
           </div>
@@ -361,7 +361,7 @@ export default function AdminPanel() {
         {/* Top bar */}
         <div style={styles.topBar}>
           <div style={styles.topBarLeft}>
-            <div style={styles.brandMarkSmall}>S5</div>
+            <div style={styles.brandMarkSmall}>A</div>
             <div>
               <div style={styles.topBarTitle}>Synergy 5M</div>
               <div style={styles.topBarSubtitle}>Admin panel</div>

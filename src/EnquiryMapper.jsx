@@ -188,7 +188,7 @@ export default function EnquiryMapper() {
             <header className="em-top">
                 <div className="em-top-in">
                     <div className="em-brand">
-                        <div className="em-mark">S5</div>
+                        <div className="em-mark">A</div>
                         <div>
                             <b>Synergy 5M</b>
                             <span>Vendor Email Dispatch Center</span>

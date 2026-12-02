@@ -197,7 +197,7 @@ const DemoPanel = () => {
         <div className="admin-wrapper" style={styles.dashboardContainer}>
             <div style={styles.topBar}>
                 <div style={styles.topBarLeft}>
-                    <div style={styles.brandMarkSmall}>S5</div>
+                    <div style={styles.brandMarkSmall}>A</div>
                     <div>
                         <div style={styles.topBarTitle}>
                             {/* Fixed: Capitalized Link component */}

@@ -842,7 +842,11 @@ router.delete('/admin/collective-enquiries/:id', requireAdminAuth, async (req, r
 
     await pool.request()
       .input('Id', sql.Int, parseInt(id, 10))
-      .query(`DELETE FROM CollectiveEnquiries WHERE Id = @Id`);
+      .query(`
+        IF OBJECT_ID('dbo.BuyerAllocations', 'U') IS NOT NULL
+          DELETE FROM [dbo].[BuyerAllocations] WHERE EnquiryId = @Id;
+        DELETE FROM CollectiveEnquiries WHERE Id = @Id;
+      `);
 
     return res.json({
       success: true,
@@ -931,7 +935,11 @@ router.delete('/admin/products/:id', requireAdminAuth, async (req, res) => {
       try {
         await pool.request()
           .input('Id', sql.NVarChar, id)
-          .query(`DELETE FROM CollectiveProducts WHERE Id = @Id`);
+          .query(`
+            IF OBJECT_ID('dbo.BuyerAllocations', 'U') IS NOT NULL
+              DELETE FROM [dbo].[BuyerAllocations] WHERE ProductId = @Id OR OpportunityId = @Id;
+            DELETE FROM CollectiveProducts WHERE Id = @Id;
+          `);
       } catch (e) {}
     }
 
