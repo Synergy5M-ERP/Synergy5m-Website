@@ -1,6 +1,11 @@
 import React from 'react';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import Swal from 'sweetalert2';
 import AdminAddProduct from '../AdminAddProduct';
+
+jest.mock('sweetalert2', () => ({
+  fire: jest.fn()
+}));
 
 const mockNavigate = jest.fn();
 
@@ -62,6 +67,12 @@ describe('AdminAddProduct View & Edit Product Workflow', () => {
         return Promise.resolve({
           ok: true,
           json: () => Promise.resolve({ success: true, message: 'Product updated successfully.', data: body })
+        });
+      }
+      if (urlStr === '/api/admin/products/PROD-101' && options.method === 'DELETE') {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ success: true, message: 'Product removed from database' })
         });
       }
       if (urlStr.includes('/api/units')) {
@@ -153,6 +164,46 @@ describe('AdminAddProduct View & Edit Product Workflow', () => {
     // Returns cleanly to View Products table
     await waitFor(() => {
       expect(screen.getByText('View and manage all active collective buy products.')).toBeInTheDocument();
+    });
+  });
+
+  test('asks SweetAlert confirmation before deleting a product and deletes only when confirmed', async () => {
+    setupFetchMock();
+    Swal.fire.mockResolvedValueOnce({ isConfirmed: false });
+
+    render(<AdminAddProduct initialTab="table" />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Caustic Soda Flakes')).toBeInTheDocument();
+    });
+
+    // Click Delete button -> Cancel in SweetAlert -> no DELETE request sent
+    fireEvent.click(screen.getByTitle('Delete Product'));
+
+    await waitFor(() => {
+      expect(Swal.fire).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: 'Do you want to delete?',
+          icon: 'warning',
+          showCancelButton: true
+        })
+      );
+    });
+
+    const cancelledDeleteCalls = global.fetch.mock.calls.filter(
+      ([, opts]) => opts?.method === 'DELETE'
+    );
+    expect(cancelledDeleteCalls).toHaveLength(0);
+
+    // Confirm deletion in SweetAlert -> DELETE request executed
+    Swal.fire.mockResolvedValue({ isConfirmed: true });
+    fireEvent.click(screen.getByTitle('Delete Product'));
+
+    await waitFor(() => {
+      const confirmedDeleteCall = global.fetch.mock.calls.find(
+        ([url, opts]) => url === '/api/admin/products/PROD-101' && opts?.method === 'DELETE'
+      );
+      expect(confirmedDeleteCall).toBeTruthy();
     });
   });
 });

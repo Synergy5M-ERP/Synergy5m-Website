@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useSearchParams, useParams, useNavigate } from 'react-router-dom';
 import {
   Printer,
@@ -10,7 +10,9 @@ import {
   Package,
   MapPin,
   ShieldCheck,
-  AlertCircle,
+  FileSearch,
+  RefreshCw,
+  Home,
   RotateCcw,
   Info,
   FileText,
@@ -29,33 +31,36 @@ export default function SupplyOfferViewPage() {
   const [error, setError] = useState(null);
   const [quote, setQuote] = useState(null);
 
-
-  useEffect(() => {
+  const fetchQuote = useCallback(async () => {
     if (!offerRef) {
-      setError('No Offer Reference provided in the URL. Please provide a valid reference.');
+      setError('No Offer Reference was provided in this link. Please verify the quotation URL.');
+      setQuote(null);
       setLoading(false);
       return;
     }
 
-    const fetchQuote = async () => {
-      setLoading(false);
-      try {
-        const res = await fetch(`/api/supply-offer/view/${encodeURIComponent(offerRef)}`);
-        const json = await res.json();
-        if (json.success && json.data) {
-          setQuote(json.data);
-        } else {
-          setError(json.message || 'Quotation not found for this reference.');
-        }
-      } catch (err) {
-        setError('Network error while retrieving quotation details. Please try again.');
-      } finally {
-        setLoading(false);
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/supply-offer/view/${encodeURIComponent(offerRef)}`);
+      const json = await res.json();
+      if (json.success && json.data) {
+        setQuote(json.data);
+      } else {
+        setQuote(null);
+        setError(json.message || 'Quotation record could not be found for this reference.');
       }
-    };
-
-    fetchQuote();
+    } catch (err) {
+      setQuote(null);
+      setError('Network error while retrieving quotation details. Please try again.');
+    } finally {
+      setLoading(false);
+    }
   }, [offerRef]);
+
+  useEffect(() => {
+    fetchQuote();
+  }, [fetchQuote]);
 
 
 
@@ -75,28 +80,73 @@ export default function SupplyOfferViewPage() {
 
   if (error || !quote) {
     return (
-      <div className="sov-error-container">
-        <div className="sov-error-card">
-          <AlertCircle size={48} className="sov-error-icon" />
-          <h2>Unable to Load Quotation</h2>
-          <p>{error || 'Quotation record could not be found.'}</p>
-          <div className="sov-error-actions">
+      <div className="sov-nf-screen">
+        {/* Ambient animated background layers */}
+        <div className="sov-nf-backdrop" aria-hidden="true">
+          <div className="sov-nf-grid"></div>
+          <div className="sov-nf-orb sov-nf-orb-teal"></div>
+          <div className="sov-nf-orb sov-nf-orb-amber"></div>
+        </div>
+
+        <main className="sov-nf-card" role="main" aria-labelledby="sov-nf-title">
+          {/* Animated visual emblem */}
+          <div className="sov-nf-visual" aria-hidden="true">
+            <span className="sov-nf-code">404</span>
+            <div className="sov-nf-orbit"></div>
+            <div className="sov-nf-halo"></div>
+            <div className="sov-nf-doc-badge">
+              <FileSearch size={36} strokeWidth={1.8} />
+              <span className="sov-nf-badge-dot">!</span>
+            </div>
+          </div>
+
+          <div className="sov-nf-eyebrow-row">
+            <span className="sov-nf-eyebrow">Quotation Not Found</span>
+            {offerRef && <span className="sov-nf-ref-chip">Ref: {offerRef}</span>}
+          </div>
+
+          <h1 id="sov-nf-title" className="sov-nf-title">
+            Unable to Locate This Quotation
+          </h1>
+
+          <p className="sov-nf-desc">
+            {error || 'This quotation may have expired, been removed, or the link may contain an incorrect Offer Reference.'}
+          </p>
+
+          <div className="sov-nf-actions">
+            {offerRef && (
+              <button
+                type="button"
+                className="sov-nf-btn sov-nf-btn-primary"
+                onClick={fetchQuote}
+              >
+                <RefreshCw size={15} />
+                <span>Retry Lookup</span>
+              </button>
+            )}
+            {/* <button
+              type="button"
+              className="sov-nf-btn sov-nf-btn-secondary"
+              onClick={() => navigate(-1)}
+            >
+              <ArrowLeft size={15} />
+              <span>Go Back</span>
+            </button> */}
             <button
               type="button"
-              className="sov-btn sov-btn-primary"
-              onClick={() => navigate('/supply-offers')}
+              className="sov-nf-btn sov-nf-btn-ghost"
+              onClick={() => navigate('/')}
             >
-              <ArrowLeft size={16} /> View All Dispatched RFQs
-            </button>
-            <button
-              type="button"
-              className="sov-btn sov-btn-secondary"
-              onClick={() => navigate('/submittedoffer')}
-            >
-              View Submitted Offers
+              <Home size={15} />
+              <span>Return Home</span>
             </button>
           </div>
-        </div>
+
+          <div className="sov-nf-footer">
+            <ShieldCheck size={14} />
+            <span>Synergy5M Collective Procurement Portal</span>
+          </div>
+        </main>
       </div>
     );
   }

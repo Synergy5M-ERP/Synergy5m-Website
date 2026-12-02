@@ -290,8 +290,8 @@
 
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import Swal from 'sweetalert2';
 import { getAuthHeaders, handleAuthError } from './AdminAuthGuard';
+import { confirmDelete, showDeleteAlert } from './utils/confirmDelete';
 
 const IconBack = (props) => (
   <svg width="15" height="15" viewBox="0 0 16 16" fill="none" {...props}>
@@ -393,25 +393,12 @@ export default function EmailDispatchHistory() {
 
   // Handler to delete a specific dispatch log record with SweetAlert2
   const handleDelete = async (itemId) => {
-    const result = await Swal.areYouSure ? Swal.fire({
-      title: 'Are you sure?',
-      text: "You won't be able to revert this dispatch log record!",
-      icon: 'warning',
-      showCancelButton: true,
-      confirmButtonColor: '#C4362E',
-      cancelButtonColor: '#6c757d',
-      confirmButtonText: 'Yes, delete it!'
-    }) : await Swal.fire({
-      title: 'Are you sure?',
-      text: "You won't be able to revert this dispatch log record!",
-      icon: 'warning',
-      showCancelButton: true,
-      confirmButtonColor: '#C4362E',
-      cancelButtonColor: '#6c757d',
-      confirmButtonText: 'Yes, delete it!'
+    const confirmed = await confirmDelete({
+      title: 'Do you want to delete?',
+      text: "You won't be able to revert this dispatch log record!"
     });
 
-    if (result.isConfirmed) {
+    if (confirmed) {
       try {
         const res = await fetch(`/api/email-dispatch-items/${itemId}`, {
           method: 'DELETE',
@@ -427,30 +414,25 @@ export default function EmailDispatchHistory() {
         if (data.success) {
           // Remove from local state instantly without full reload
           setHistoryData(prev => prev.filter(item => item.Id !== itemId));
-          
-          Swal.fire({
+
+          showDeleteAlert({
+            success: true,
             title: 'Deleted!',
-            text: 'The dispatch record has been deleted successfully.',
-            icon: 'success',
-            confirmButtonColor: '#14524A',
-            timer: 2000,
-            timerProgressBar: true
+            text: 'The dispatch record has been deleted successfully.'
           });
         } else {
-          Swal.fire({
+          showDeleteAlert({
+            success: false,
             title: 'Error!',
-            text: data.message || 'Failed to delete record.',
-            icon: 'error',
-            confirmButtonColor: '#14524A'
+            text: data.message || 'Failed to delete record.'
           });
         }
       } catch (err) {
         console.error('Delete request failed:', err);
-        Swal.fire({
+        showDeleteAlert({
+          success: false,
           title: 'Network Error!',
-          text: 'Failed to delete the record due to a network error.',
-          icon: 'error',
-          confirmButtonColor: '#14524A'
+          text: 'Failed to delete the record due to a network error.'
         });
       }
     }

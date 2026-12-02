@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import './AdminAddProduct.css';
 import './SupplyOffersHub.css';
+import { confirmDelete, showDeleteAlert } from './utils/confirmDelete';
 
 export default function SupplyOffersHub({ defaultTab = 'sent' }) {
   const navigate = useNavigate();
@@ -749,9 +750,12 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
   // Delete a specific buyer allocation record from Stage 7
   const handleDeleteBuyerAllocation = async (allocationRef) => {
     if (!allocationRef) return;
-    if (!window.confirm(`Remove buyer allocation ${allocationRef}? This will delete this buyer offer record from Stage 7.`)) {
-      return;
-    }
+    const confirmed = await confirmDelete({
+      title: 'Do you want to delete?',
+      text: `Do you want to remove buyer allocation ${allocationRef}? This will delete this buyer offer record from Stage 7.`
+    });
+    if (!confirmed) return;
+
     setError(null);
     setActionSuccess('');
     try {
@@ -763,12 +767,21 @@ export default function SupplyOffersHub({ defaultTab = 'sent' }) {
         throw new Error(data.message || 'Failed to delete buyer allocation.');
       }
       setActionSuccess(data.message || `Allocation ${allocationRef} removed.`);
+      showDeleteAlert({
+        success: true,
+        title: 'Deleted!',
+        text: data.message || `Buyer allocation ${allocationRef} has been deleted.`
+      });
       if (activeEvalGroup) {
         await fetchAllocationsForActiveGroup(activeEvalGroup.rfqReference, activeEvalGroup.productName);
       }
     } catch (err) {
       console.error('Error deleting buyer allocation:', err);
       setError(err.message);
+      showDeleteAlert({
+        success: false,
+        text: err.message || 'Failed to delete buyer allocation.'
+      });
     }
   };
 

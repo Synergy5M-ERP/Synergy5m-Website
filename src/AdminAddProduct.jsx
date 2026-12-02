@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { getAuthHeaders } from './AdminAuthGuard';
+import { confirmDelete, showDeleteAlert } from './utils/confirmDelete';
 import {
   Package,
   Layers,
@@ -361,7 +362,12 @@ export default function AdminAddProduct({ initialTab }) {
   };
 
   const handleDeleteEnquiry = async (id, company) => {
-    if (!window.confirm(`Delete enquiry #${id} from "${company}"?`)) return;
+    const confirmed = await confirmDelete({
+      title: 'Do you want to delete?',
+      text: `Do you want to delete enquiry #${id} from "${company}"? This action cannot be undone.`
+    });
+    if (!confirmed) return;
+
     try {
       const res = await fetch(`/api/admin/collective-enquiries/${encodeURIComponent(id)}`, {
         method: 'DELETE',
@@ -370,12 +376,25 @@ export default function AdminAddProduct({ initialTab }) {
       const json = await res.json();
       if (res.ok && json.success) {
         showToast(`Enquiry #${id} deleted from database`, 'success');
+        showDeleteAlert({
+          success: true,
+          title: 'Deleted!',
+          text: `Enquiry #${id} has been deleted successfully.`
+        });
         loadEnquiries();
       } else {
         showToast('Failed to delete enquiry', 'error');
+        showDeleteAlert({
+          success: false,
+          text: json.message || 'Failed to delete enquiry.'
+        });
       }
     } catch (err) {
       showToast('Error deleting enquiry: ' + err.message, 'error');
+      showDeleteAlert({
+        success: false,
+        text: err.message || 'Error deleting enquiry.'
+      });
     }
   };
 
@@ -629,7 +648,12 @@ export default function AdminAddProduct({ initialTab }) {
 
   // Delete product
   const handleDeleteProduct = async (id, name) => {
-    if (!window.confirm(`Are you sure you want to delete "${name || id}"?`)) return;
+    const confirmed = await confirmDelete({
+      title: 'Do you want to delete?',
+      text: `Do you want to delete "${name || id}"? This action cannot be undone.`
+    });
+    if (!confirmed) return;
+
     try {
       const res = await fetch(`/api/admin/products/${encodeURIComponent(id)}`, {
         method: 'DELETE',
@@ -643,12 +667,25 @@ export default function AdminAddProduct({ initialTab }) {
         } catch (e) { }
 
         showToast(json.message || 'Product removed from database', 'success');
+        showDeleteAlert({
+          success: true,
+          title: 'Deleted!',
+          text: json.message || `"${name || id}" has been deleted successfully.`
+        });
         loadDbProducts();
       } else {
         showToast('Failed to delete product', 'error');
+        showDeleteAlert({
+          success: false,
+          text: json.message || 'Failed to delete product.'
+        });
       }
     } catch (err) {
       showToast('Error deleting product: ' + err.message, 'error');
+      showDeleteAlert({
+        success: false,
+        text: err.message || 'Error deleting product.'
+      });
     }
   };
 
