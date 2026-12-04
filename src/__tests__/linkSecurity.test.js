@@ -9,8 +9,14 @@ const {
   buildSignedSupplyOfferUrl,
   signOfferViewRef,
   verifyOfferViewRef,
-  buildSignedOfferViewUrl
+  buildSignedOfferViewUrl,
+  signBuyerOfferRef,
+  verifyBuyerOfferRef,
+  buildSignedBuyerOfferUrl,
+  verifyAdminToken,
+  JWT_SECRET
 } = require('../../auth');
+const jwt = require('jsonwebtoken');
 
 describe('Vendor & Offer Link Cryptographic Security (HMAC-SHA256)', () => {
   const sampleParams = {
@@ -70,5 +76,33 @@ describe('Vendor & Offer Link Cryptographic Security (HMAC-SHA256)', () => {
     const check = isValidAdminRequest({ headers: { authorization: `Bearer ${token}` } });
     expect(check.valid).toBe(true);
     expect(check.admin.role).toBe('admin');
+
+    // Query-string JWT tokens and non-admin roles must be rejected
+    expect(isValidAdminRequest({ headers: {}, query: { token } }).valid).toBe(false);
+    const nonAdminToken = jwt.sign({ username: 'user', role: 'viewer' }, JWT_SECRET, { expiresIn: '1h' });
+    expect(isValidAdminRequest({ headers: { authorization: `Bearer ${nonAdminToken}` } }).valid).toBe(false);
+
+    const mockRes = () => {
+      const res = { statusCode: 200, body: null };
+      res.status = (c) => { res.statusCode = c; return res; };
+      res.json = (b) => { res.body = b; return res; };
+      return res;
+    };
+    const next = jest.fn();
+    const res403 = mockRes();
+    verifyAdminToken({ headers: { authorization: `Bearer ${nonAdminToken}` } }, res403, next);
+    expect(res403.statusCode).toBe(403);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  test('verifies buyer allocation offer signatures and rejects enumeration', () => {
+    const url = buildSignedBuyerOfferUrl('https://synergy5m.com', 'ALLOC-2026-0001-1');
+    const parsed = new URL(url);
+    const sig = parsed.searchParams.get('sig');
+
+    expect(sig).toBe(signBuyerOfferRef('ALLOC-2026-0001-1'));
+    expect(verifyBuyerOfferRef('ALLOC-2026-0001-1', sig)).toBe(true);
+    expect(verifyBuyerOfferRef('ALLOC-2026-0001-2', sig)).toBe(false);
+    expect(verifyBuyerOfferRef('ALLOC-2026-0001-1', '')).toBe(false);
   });
 });

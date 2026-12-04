@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
+import Swal from "sweetalert2";
 import {
   ArrowRight,
   Boxes,
@@ -27,6 +28,7 @@ import {
 import Logo from "./synlogo.png";
 import "./NewLandingPage.css";
 import ERPModulesBook from "./Erpmodulesbook";
+import ErpEngagementModels, { ERP_ENGAGEMENT_MODELS } from "./components/ErpEngagementModels";
 import ProductsOpenForEnquiries from "./ProductsOpenForEnquiries";
 import { DpdpConsentField, DpdpLegalModal } from "./components/DpdpCompliance";
 import CollectiveBuyShowcase from "./CollectiveBuyShowcase";
@@ -1573,6 +1575,9 @@ function NewLandingPage() {
   const [activeERP, setActiveERP] = useState(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [modal, setModal] = useState(null);
+  const [selectedSubscriptionPlan, setSelectedSubscriptionPlan] = useState(
+    ERP_ENGAGEMENT_MODELS[1]?.modelTitle || "Partial Investment + AMC"
+  );
   const [legalModalTab, setLegalModalTab] = useState(null);
   const [rolePrompt, setRolePrompt] = useState(null);
   const [categories] = useState(defaultItemCategories);
@@ -1702,7 +1707,7 @@ function NewLandingPage() {
         try {
           const exists = await checkEmailExists(email);
           if (exists) {
-            window.alert(`${label}: ${EMAIL_EXISTS_MESSAGE}`);
+            await showFormAlert("warning", "Email Already Registered", `${label}: ${EMAIL_EXISTS_MESSAGE}`);
             formElement.elements[field]?.focus();
             return; // stop - data is not saved
           }
@@ -1722,7 +1727,7 @@ function NewLandingPage() {
         try {
           const exists = await checkEmailExists(trialEmail);
           if (exists) {
-            window.alert(`Email: ${EMAIL_EXISTS_MESSAGE}`);
+            await showFormAlert("warning", "Email Already Registered", `Email: ${EMAIL_EXISTS_MESSAGE}`);
             formElement.elements["email"]?.focus();
             return; // stop - data is not saved
           }
@@ -1746,6 +1751,14 @@ function NewLandingPage() {
     sendFormData(formType, formData);
   };
 
+  const showFormAlert = (icon, title, text) =>
+    Swal.fire({
+      icon,
+      title,
+      text,
+      confirmButtonColor: "#ea580c",
+    });
+
   const sendFormData = async (formType, formData) => {
     let endpoint = "/api/inquiries";
     let isMultipart = false;
@@ -1757,6 +1770,8 @@ function NewLandingPage() {
       endpoint = "/api/demo-request";
     } else if (formType === "trial") {
       endpoint = "/api/trial-request";
+    } else if (formType === "subscription") {
+      endpoint = "/api/subscription-inquiry";
     }
 
     try {
@@ -1776,24 +1791,47 @@ function NewLandingPage() {
         });
       }
 
-      const result = await response.json();
-      if (response.ok && result.success) {
-        window.alert(
-          result.message ||
-          "Thank you. Your request has been submitted for review by Synergy5M."
+      const rawText = await response.text();
+      let result = null;
+      try {
+        result = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        const preview = rawText.replace(/<[^>]+>/g, " ").trim().slice(0, 140);
+        await showFormAlert(
+          "error",
+          `Server Error (HTTP ${response.status})`,
+          `Please ensure the backend server is running on port 8080.${preview ? ` (${preview})` : ""}`
         );
+        return;
+      }
+
+      if (response.ok && result.success) {
         closeModal();
+        await showFormAlert(
+          "success",
+          "Submitted Successfully",
+          result.message ||
+            "Thank you. Your request has been submitted for review by Synergy5M."
+        );
       } else if (response.status === 409) {
         // Backend rejected because the email already exists
-        window.alert(result.message || EMAIL_EXISTS_MESSAGE);
+        await showFormAlert(
+          "warning",
+          "Email Already Registered",
+          result.message || EMAIL_EXISTS_MESSAGE
+        );
       } else {
-        window.alert(
-          "Submission error: " + (result.message || "Failed to submit.")
+        await showFormAlert(
+          "error",
+          "Submission Error",
+          result.message || `HTTP ${response.status} failed to submit.`
         );
       }
     } catch (err) {
       console.error("Submission failed:", err);
-      window.alert(
+      await showFormAlert(
+        "error",
+        "Server Unreachable",
         "Server error. Please ensure the backend server is reachable."
       );
     }
@@ -1815,6 +1853,13 @@ function NewLandingPage() {
   };
 
   const openERP = (module) => setActiveERP(module);
+
+  const openSubscriptionPlanModal = (planModel) => {
+    setSelectedSubscriptionPlan(
+      planModel?.modelTitle || ERP_ENGAGEMENT_MODELS[1]?.modelTitle || "Partial Investment + AMC"
+    );
+    setModal("subscription");
+  };
 
   return (
     <div className="synergy-site">
@@ -1880,6 +1925,7 @@ function NewLandingPage() {
               <button className="nav-link" onClick={() => scrollTo("consulting")}>
                 CONSULTING
               </button>
+
 
 
 
@@ -2106,6 +2152,7 @@ function NewLandingPage() {
               </button>
             </aside>
           </div>
+          <ErpEngagementModels onSelectPlan={openSubscriptionPlanModal} />
         </section>
 
         {/* ========================================================================= */}
@@ -3008,6 +3055,91 @@ function NewLandingPage() {
             </form>
           </Modal>
         )}
+
+      {modal === "subscription" && (
+        <Modal
+          close={closeModal}
+          title="Choose SYN ERP 10 Plan"
+          subtitle="Fill in your details and we will email complete plan & costing details to you and notify our ERP team."
+          onBookDemo={() => setModal("demo")}
+        >
+          <form
+            key={`sub-${selectedSubscriptionPlan}`}
+            onSubmit={(e) => submitForm(e, "subscription")}
+          >
+            <div className="form-grid">
+              <Field label="Selected Plan" required>
+                <select
+                  name="selectedPlan"
+                  required
+                  value={selectedSubscriptionPlan}
+                  onChange={(e) => setSelectedSubscriptionPlan(e.target.value)}
+                >
+                  {ERP_ENGAGEMENT_MODELS.map((plan) => (
+                    <option key={plan.id} value={plan.modelTitle}>
+                      {plan.optionLabel} — {plan.modelTitle}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+
+              <Field label="Your Name" required>
+                <input name="fullName" required placeholder="Enter your full name" />
+              </Field>
+
+              <Field label="Business Email" required>
+                <input
+                  name="businessEmail"
+                  required
+                  type="email"
+                  placeholder="you@company.com"
+                />
+              </Field>
+
+              <Field label="Company Name" required>
+                <input name="companyName" required placeholder="Company name" />
+              </Field>
+
+              <Field label="Mobile Number" required>
+                <input
+                  name="officialMobile"
+                  required
+                  type="tel"
+                  placeholder="Business contact number"
+                />
+              </Field>
+
+              <Field label="Estimated ERP Users">
+                <select name="userCount" defaultValue="1 - 10 Users">
+                  <option value="1 - 10 Users">1 - 10 Users</option>
+                  <option value="11 - 25 Users">11 - 25 Users</option>
+                  <option value="26 - 50 Users">26 - 50 Users</option>
+                  <option value="50+ Users">50+ Users</option>
+                </select>
+              </Field>
+
+              <Field label="Requirements / Questions" className="full-span">
+                <textarea
+                  name="requirement"
+                  rows="3"
+                  placeholder="Share your modules, customisation scope, or costing questions (optional)"
+                />
+              </Field>
+            </div>
+
+            <DpdpConsentField
+              purpose="emailing you SYN ERP 10 plan & costing details and having our ERP team contact you"
+              onOpenLegal={(tab) => setLegalModalTab(tab)}
+            />
+
+            <div className="form-actions">
+              <button className="blue-btn" type="submit">
+                Send Plan Details <ArrowRight size={16} />
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
 
       {rolePrompt && (
         <div className="swal-overlay">

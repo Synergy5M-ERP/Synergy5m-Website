@@ -3,8 +3,21 @@ const router = express.Router();
 const fs = require('fs');
 const path = require('path');
 const { sql, poolPromise } = require('./db');
-const { verifyAdminToken } = require('./auth');
+const {
+  verifyAdminToken,
+  isValidAdminRequest,
+  verifyRfqLinkParams,
+} = require('./auth');
+const rateLimit = require('express-rate-limit');
 const nodemailer = require('nodemailer');
+
+const collectivePublicLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many requests. Please slow down and try again shortly.' },
+});
 
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || 'smtp.gmail.com',
@@ -36,14 +49,10 @@ function escapeHtml(str) {
 
 
 /**
- * Robust Admin Authentication Middleware
- * Enforces JWT verification in production or whenever Authorization header is present.
+ * Strict Admin Authentication Middleware
+ * Always enforces JWT verification without environment bypasses.
  */
 function requireAdminAuth(req, res, next) {
-  const authHeader = req.headers['authorization'] || req.headers['Authorization'];
-  if (!authHeader && (process.env.NODE_ENV === 'development' || !process.env.NODE_ENV)) {
-    return next();
-  }
   return verifyAdminToken(req, res, next);
 }
 
@@ -451,7 +460,7 @@ router.put('/admin/products/:id', requireAdminAuth, async (req, res) => {
  * POST /api/public/enquiries
  * Inserts a buyer enquiry directly into [CollectiveEnquiries] table.
  */
-router.post('/public/enquiries', async (req, res) => {
+router.post('/public/enquiries', collectivePublicLimiter, async (req, res) => {
   try {
     const {
       productId,
@@ -1051,6 +1060,7 @@ router.get('/collective-buying/opportunities', async (req, res) => {
  */
 router.get(['/collective-buying/opportunity-data', '/collective-buying/opportunity-data/:id'], async (req, res) => {
   try {
+    const adminCheck = isValidAdminRequest(req);
     const reqId = req.params.id || req.query.id;
     const pool = await poolPromise;
 
@@ -1176,11 +1186,12 @@ router.get(['/collective-buying/opportunity-data', '/collective-buying/opportuni
         region = region.split(',')[0].trim();
       }
 
+      const refCode = `Buyer ${String(index + 1).padStart(3, '0')}`;
       return {
         id: enq.Id || enq.id,
-        ref: `Buyer ${String(index + 1).padStart(3, '0')}`,
-        companyName: enq.CompanyName || enq.companyName || '',
-        contactPerson: enq.ContactPerson || enq.contactPerson || '',
+        ref: refCode,
+        companyName: adminCheck.valid ? (enq.CompanyName || enq.companyName || '') : refCode,
+        contactPerson: adminCheck.valid ? (enq.ContactPerson || enq.contactPerson || '') : 'Verified Industrial Buyer',
         targetDeliveryDate: enq.TargetDeliveryDate || enq.targetDeliveryDate || null,
         region: region,
         quantity: qty,
@@ -1212,7 +1223,15 @@ router.get(['/collective-buying/opportunity-data', '/collective-buying/opportuni
             WHERE OpportunityId = @Pid OR ProductName LIKE @Pname
             ORDER BY CreatedAt DESC
           `);
-        supplierOffers = quoRes.recordset || [];
+        supplierOffers = (quoRes.recordset || []).map((offer, idx) =>
+          adminCheck.valid
+            ? offer
+            : {
+                ...offer,
+                SupplierName: `Verified Consortium Supplier #${idx + 1}`,
+                SupplierEmail: undefined,
+              }
+        );
       } catch (e) {
         console.warn('Error querying supplier offers:', e.message);
       }
@@ -1287,8 +1306,15 @@ router.get(['/collective-buying/opportunity-data', '/collective-buying/opportuni
  * POST /api/collective-buying/supplier-offer
  * Records a supplier quotation directly into [CollectiveOffers] table in Azure SQL.
  */
-router.post('/collective-buying/supplier-offer', async (req, res) => {
+router.post('/collective-buying/supplier-offer', collectivePublicLimiter, async (req, res) => {
   try {
+    const adminCheck = isValidAdminRequest(req);
+    if (!adminCheck.valid && !verifyRfqLinkParams(req.body?.linkParams || {})) {
+      return res.status(403).json({
+        success: false,
+        message: 'Authentication or valid signed quotation link required to submit supplier offers.',
+      });
+    }
     const {
       opportunityId,
       productName,

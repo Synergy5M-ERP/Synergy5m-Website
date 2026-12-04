@@ -1,35 +1,48 @@
 require('dotenv').config();
 const path = require('path');
 const express = require('express');
-const sql = require('mssql');
 const nodemailer = require('nodemailer');
 const multer = require('multer');
+const { sql, poolPromise } = require('./db');
 const { verifyAdminToken } = require('./auth');
 
 const allowedAttachmentExtensions = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.doc', '.docx', '.xls', '.xlsx', '.txt'];
+const allowedAttachmentMimes = [
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'text/plain',
+];
+
+function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
 
 const upload = multer({ 
     limits: { 
-        fieldSize: 50 * 1024 * 1024, // 50MB limit for text fields like rich-text HTML
-        fileSize: 10 * 1024 * 1024   // 10MB limit for file attachments
+        fieldSize: 5 * 1024 * 1024, // 5MB limit for rich-text HTML fields
+        fileSize: 10 * 1024 * 1024  // 10MB limit for file attachments
     },
     fileFilter: (req, file, cb) => {
         const ext = path.extname(file.originalname).toLowerCase();
-        if (!allowedAttachmentExtensions.includes(ext)) {
+        if (!allowedAttachmentExtensions.includes(ext) || !allowedAttachmentMimes.includes(file.mimetype)) {
             return cb(new Error("File format not allowed for attachments. Only standard documents/images are accepted."));
         }
         cb(null, true);
     }
 });
 const router = express.Router();
-
-const dbConfig = {
-    user: process.env.DB_USER,
-    password: process.env.DB_PASSWORD,
-    server: process.env.DB_SERVER,
-    database: process.env.DB_NAME,
-    options: { encrypt: true, enableArithAbort: true }
-};
 
 const transporter = nodemailer.createTransport({
     host: process.env.SMTP_HOST || 'smtp.gmail.com',
@@ -49,7 +62,8 @@ const transporter = nodemailer.createTransport({
  */
 router.get('/api/vendors', verifyAdminToken, async (req, res) => {
     try {
-        let pool = await sql.connect(dbConfig);
+        const pool = await poolPromise;
+        if (!pool) return res.status(503).json({ success: false, message: 'Database connection unavailable.' });
         const search = req.query.search || '';
         const industry = req.query.industry || '';
         const category = req.query.category || '';
@@ -83,7 +97,8 @@ router.get('/api/vendors', verifyAdminToken, async (req, res) => {
 // Endpoint to fetch unique Industries and Categories for dropdown filters
 router.get('/api/vendor-filters', verifyAdminToken, async (req, res) => {
     try {
-        let pool = await sql.connect(dbConfig);
+        const pool = await poolPromise;
+        if (!pool) return res.status(503).json({ success: false, message: 'Database connection unavailable.' });
         const request = pool.request();
         
         const industriesResult = await request.query('SELECT DISTINCT industry FROM [dbo].[Potential_Vendor] WHERE industry IS NOT NULL AND industry != \'\'');
@@ -109,7 +124,8 @@ router.delete('/api/email-dispatch-items/:id', verifyAdminToken, async (req, res
     }
 
     try {
-        let pool = await sql.connect(dbConfig);
+        const pool = await poolPromise;
+        if (!pool) return res.status(503).json({ success: false, message: 'Database connection unavailable.' });
         const request = pool.request();
         request.input('id', sql.Int, itemId);
 
@@ -145,7 +161,8 @@ router.post('/api/send-vendor-emails-attachment', verifyAdminToken, upload.singl
     }
 
     try {
-        let pool = await sql.connect(dbConfig);
+        const pool = await poolPromise;
+        if (!pool) return res.status(503).json({ success: false, message: 'Database connection unavailable.' });
         const validIds = parsedIds.map(id => parseInt(id, 10)).filter(id => !isNaN(id) && id > 0);
         if (!validIds.length) {
             return res.status(400).json({ success: false, message: 'Invalid vendor IDs.' });
@@ -178,13 +195,13 @@ router.post('/api/send-vendor-emails-attachment', verifyAdminToken, upload.singl
             }
 
             let personalizedBody = (bodyTemplate || '')
-                .replace(/{{Company_Name}}/g, vendor.Company_Name || '')
-                .replace(/{{Contact_Person}}/g, vendor.Contact_Person || 'Valued Partner')
-                .replace(/{{GST_Number}}/g, vendor.GST_Number || 'N/A')
+                .replace(/{{Company_Name}}/g, escapeHtml(vendor.Company_Name || ''))
+                .replace(/{{Contact_Person}}/g, escapeHtml(vendor.Contact_Person || 'Valued Partner'))
+                .replace(/{{GST_Number}}/g, escapeHtml(vendor.GST_Number || 'N/A'))
                 .replace(
                     /<a\s+[^>]*href=["'](https:\/\/synergy5m\.com\/?|https:\/\/synergy5m\.com\/#collective-buy|https:\/\/synergy5m\.com\/products-open-for-enquiries)["'][^>]*>([\s\S]*?)<\/a>/gi,
                     (match, url, text) => {
-                        const cleanText = text.replace(/<[^>]*>/g, '').trim() || '📄 View Buying Enquiry';
+                        const cleanText = escapeHtml(text.replace(/<[^>]*>/g, '').trim() || '📄 View Buying Enquiry');
                         return `<table width="100%" border="0" cellspacing="0" cellpadding="0" style="text-align: center; margin: 24px 0;">
                           <tr>
                             <td align="center">
@@ -206,8 +223,9 @@ router.post('/api/send-vendor-emails-attachment', verifyAdminToken, upload.singl
             };
 
             if (attachmentFile) {
+                const safeFilename = path.basename(attachmentFile.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
                 mailOptions.attachments = [{
-                    filename: attachmentFile.originalname,
+                    filename: safeFilename,
                     content: attachmentFile.buffer
                 }];
             }
@@ -278,7 +296,8 @@ router.get('/api/email-templates', verifyAdminToken, async (req, res) => {
 // Single unified endpoint for fetching email dispatch history
 router.get('/api/email-dispatch-history', verifyAdminToken, async (req, res) => {
     try {
-        let pool = await sql.connect(dbConfig);
+        const pool = await poolPromise;
+        if (!pool) return res.status(503).json({ success: false, message: 'Database connection unavailable.' });
         const result = await pool.request().query(`
             SELECT 
                 i.Id AS Id,            

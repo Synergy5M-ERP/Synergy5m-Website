@@ -95,7 +95,7 @@ export default function OpportunityView() {
         ? `/api/collective-buying/opportunity-data/${encodeURIComponent(oppIdentifier)}`
         : `/api/collective-buying/opportunity-data`;
 
-      const res = await fetch(url);
+      const res = await fetch(url, { headers: getAuthHeaders() });
       const json = await res.json();
 
       if (!res.ok || !json.success || !json.opportunity) {
@@ -242,7 +242,7 @@ export default function OpportunityView() {
 
       const res = await fetch('/api/collective-buying/supplier-offer', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       });
       const json = await res.json();

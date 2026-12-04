@@ -117,7 +117,7 @@ export default function SendEnquiryToVendors() {
     useEffect(() => {
         if (!id) return;
         setLoading(true);
-        axios.get(`/api/collective-buying/opportunity-data/${id}`)
+        axios.get(`/api/collective-buying/opportunity-data/${id}`, { headers: getAuthHeaders() })
             .then(res => {
                 const data = res.data;
                 setOppData(data.opportunity);

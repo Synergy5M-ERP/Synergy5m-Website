@@ -22,6 +22,9 @@ const {
   buildSignedSupplyOfferUrl,
   verifyOfferViewRef,
   buildSignedOfferViewUrl,
+  signBuyerOfferRef,
+  verifyBuyerOfferRef,
+  buildSignedBuyerOfferUrl,
 } = require("./auth");
 
 const app = express();
@@ -176,12 +179,14 @@ const upload = multer({
   },
 });
 
-// Serve uploads with security headers preventing HTML/script execution
+// Serve uploads strictly to authenticated admins with download/sandbox headers
 app.use(
   "/uploads",
+  verifyAdminToken,
   (req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Security-Policy", "default-src 'none'");
+    res.setHeader("Content-Disposition", "attachment");
     next();
   },
   express.static(uploadDir)
@@ -253,7 +258,8 @@ app.get("/api/health", async (req, res) => {
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
-    return res.status(500).json({ status: "Degraded", error: err.message });
+    console.error("Health check error:", err.message);
+    return res.status(500).json({ status: "Degraded" });
   }
 });
 
@@ -600,8 +606,6 @@ app.post("/api/business-connect", publicFormLimiter, uploadFields, async (req, r
       const query = `
         DECLARE @NextId INT;
         DECLARE @NextNum INT;
-        DECLARE @Prefix NVARCHAR(10) = '${prefix}';
-        DECLARE @PrefixLen INT = ${prefixLen};
         DECLARE @PrefixPattern NVARCHAR(20) = @Prefix + '%';
 
         -- Generate Next Integer ID
@@ -643,6 +647,8 @@ app.post("/api/business-connect", publicFormLimiter, uploadFields, async (req, r
 
       const result = await pool
         .request()
+        .input("Prefix", sql.NVarChar(10), prefix)
+        .input("PrefixLen", sql.Int, prefixLen)
         .input("Category", sql.NVarChar(20), category)
         .input("CompanyName", sql.NVarChar(250), (d.companyName || "").trim())
         .input("GSTIN", sql.NVarChar(15), (d.gstin || "").trim())
@@ -725,7 +731,7 @@ app.post("/api/business-connect", publicFormLimiter, uploadFields, async (req, r
       });
     }
     console.error("Error saving BusinessEnquiry:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: "Failed to save enquiry. Please try again." });
   }
 });
 
@@ -990,6 +996,488 @@ app.post("/api/trial-request", publicFormLimiter, async (req, res) => {
   }
 });
 
+const SUBSCRIPTION_PLAN_DETAILS = {
+  "One-Time Development & Ownership": {
+    optionLabel: "OPTION 1",
+    tagLine: "Maximum flexibility",
+    customisationLevel: "Extensive / High Customisation",
+    bestSuitedFor: "Businesses seeking a highly customised ERP solution.",
+    summary: "Dedicated customer-specific ERP tailored around your workflows with one-time development and implementation charges.",
+    highlights: [
+      "One-time development & implementation charges",
+      "Extensive workflow & business process customisation",
+      "Custom feature additions as per mutually agreed requirements",
+      "Dedicated customer-specific ERP solution",
+    ],
+    proposalTerms: [
+      "Software ownership & IP rights defined per proposal",
+      "Dedicated hosting, technical support & upgrades scoped",
+      "Complete data ownership & exit terms documented",
+    ],
+  },
+  "Partial Investment + AMC": {
+    optionLabel: "OPTION 2",
+    tagLine: "Balanced + AMC",
+    customisationLevel: "Moderate / Selective Customisation",
+    bestSuitedFor: "Businesses looking for a balanced investment with flexibility.",
+    summary: "Shared upfront development charges paired with ongoing technical support, maintenance, and agreed system updates via AMC.",
+    highlights: [
+      "Partial upfront development charges",
+      "Reasonable customisation aligned to business workflows",
+      "Ongoing AMC technical support & agreed system updates",
+      "Additional customisation undertaken on mutual commercial terms",
+    ],
+    proposalTerms: [
+      "Shared investment & software terms defined per proposal",
+      "Structured AMC coverage for maintenance & updates",
+      "Hosting, data ownership & exit terms clearly outlined",
+    ],
+  },
+  "User-Based Monthly Subscription": {
+    optionLabel: "OPTION 3",
+    tagLine: "Monthly Subscription",
+    customisationLevel: "Branding & Profile Only",
+    bestSuitedFor: "Businesses looking for a standard ERP solution with lower initial investment.",
+    summary: "Predictable monthly per-user ERP subscription on standard predefined modules with company profile & statutory branding.",
+    highlights: [
+      "Monthly subscription based on number of ERP users",
+      "Standard ERP functionalities & predefined modules",
+      "Company-specific branding: Company Name, Registered Office Address, GST / Tax Details & Company Logo",
+      "No functional or workflow-level customisation under standard plan",
+    ],
+    proposalTerms: [
+      "Predictable monthly SaaS subscription & managed hosting",
+      "Standard support, updates & company profile setup included",
+      "Data ownership & clean exit terms stated in proposal",
+    ],
+  },
+};
+
+app.post("/api/subscription-inquiry", publicFormLimiter, async (req, res) => {
+  try {
+    const {
+      fullName,
+      businessEmail,
+      companyName,
+      officialMobile,
+      selectedPlan,
+      userCount,
+      requirement,
+    } = req.body;
+
+    const cleanName = String(fullName || "").trim();
+    const cleanEmail = String(businessEmail || "").trim().toLowerCase();
+    const cleanCompany = String(companyName || "").trim();
+    const cleanMobile = String(officialMobile || "").trim();
+    const cleanPlan = String(selectedPlan || "").trim();
+    const cleanUsers = String(userCount || "Not specified").trim();
+    const cleanReq = String(requirement || "None specified").trim();
+
+    if (!cleanName || !cleanEmail || !cleanCompany || !cleanMobile || !cleanPlan) {
+      return res.status(400).json({
+        success: false,
+        message: "Please fill in all mandatory subscription inquiry fields.",
+      });
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide a valid business email address.",
+      });
+    }
+
+    const planMeta = SUBSCRIPTION_PLAN_DETAILS[cleanPlan] || {
+      optionLabel: "SYN ERP 10",
+      tagLine: "Custom Plan",
+      customisationLevel: "As discussed in commercial proposal",
+      bestSuitedFor: "Enterprises looking for a tailored SYN ERP 10 deployment.",
+      summary: "SYN ERP 10 commercial engagement inquiry.",
+      highlights: ["Master-driven modules", "Real-time MIS & dashboards", "Mobile-friendly secure access"],
+      proposalTerms: [
+        "Software ownership & commercial scope defined in proposal",
+        "Hosting, support & upgrades outlined transparently",
+        "Data ownership & exit terms documented clearly",
+      ],
+    };
+
+    const referenceId = `SUB-${Date.now().toString().slice(-6)}`;
+    const pool = await poolPromise;
+    let savedToDb = false;
+
+    if (pool) {
+      try {
+        await pool
+          .request()
+          .input("ReferenceId", sql.NVarChar(40), referenceId)
+          .input("FullName", sql.NVarChar(150), cleanName)
+          .input("BusinessEmail", sql.NVarChar(255), cleanEmail)
+          .input("CompanyName", sql.NVarChar(200), cleanCompany)
+          .input("OfficialMobile", sql.NVarChar(40), cleanMobile)
+          .input("SelectedPlan", sql.NVarChar(150), cleanPlan)
+          .input("CustomisationLevel", sql.NVarChar(150), planMeta.customisationLevel)
+          .input("UserCount", sql.NVarChar(60), cleanUsers)
+          .input("Requirement", sql.NVarChar(sql.MAX), cleanReq)
+          .query(`
+            INSERT INTO dbo.SubscriptionInquiries (
+              ReferenceId, FullName, BusinessEmail, CompanyName, OfficialMobile,
+              SelectedPlan, CustomisationLevel, UserCount, Requirement
+            )
+            VALUES (
+              @ReferenceId, @FullName, @BusinessEmail, @CompanyName, @OfficialMobile,
+              @SelectedPlan, @CustomisationLevel, @UserCount, @Requirement
+            );
+          `);
+        savedToDb = true;
+      } catch (dbErr) {
+        console.warn("DB insert failed for SubscriptionInquiry, saving to JSONL fallback:", dbErr.message);
+      }
+    }
+
+    if (!savedToDb) {
+      safeAppendJson("subscription_inquiries.jsonl", {
+        referenceId,
+        fullName: cleanName,
+        businessEmail: cleanEmail,
+        companyName: cleanCompany,
+        officialMobile: cleanMobile,
+        selectedPlan: cleanPlan,
+        customisationLevel: planMeta.customisationLevel,
+        userCount: cleanUsers,
+        requirement: cleanReq,
+        submittedAt: new Date().toISOString(),
+      });
+    }
+
+    const highlightsListHtml = planMeta.highlights
+      .map(
+        (item) =>
+          `<tr>
+            <td width="22" valign="top" style="padding: 4px 0; color: #ea580c; font-weight: 700; font-size: 14px;">&#10003;</td>
+            <td style="padding: 4px 0; color: #334155; font-size: 13.5px; line-height: 1.5;">${escapeHtml(item)}</td>
+          </tr>`
+      )
+      .join("");
+
+    const proposalTermsHtml = (planMeta.proposalTerms || [])
+      .map(
+        (term) =>
+          `<li style="margin-bottom: 5px; color: #475569; font-size: 13px; line-height: 1.45;">${escapeHtml(term)}</li>`
+      )
+      .join("");
+
+    const submittedDate = new Date().toLocaleDateString("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    });
+
+    const customerMailHtml = `
+      <!DOCTYPE html>
+      <html>
+      <body style="margin: 0; padding: 0; background-color: #f8fafc; font-family: 'Segoe UI', Arial, sans-serif; color: #1e293b;">
+        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #f8fafc; padding: 28px 12px;">
+          <tr>
+            <td align="center">
+              <table width="640" border="0" cellspacing="0" cellpadding="0" style="max-width: 640px; width: 100%; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+                <!-- Hero Header -->
+                <tr>
+                  <td style="background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding: 26px 28px; border-bottom: 4px solid #f97316;">
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                      <tr>
+                        <td valign="top">
+                          <span style="display: inline-block; background-color: #f97316; color: #ffffff; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; letter-spacing: 0.06em; text-transform: uppercase;">
+                            SYN ERP 10 &bull; Commercial Plan Details
+                          </span>
+                          <h1 style="margin: 10px 0 4px 0; color: #ffffff; font-size: 22px; font-weight: 700; line-height: 1.25;">
+                            Thank You for Your Interest, ${escapeHtml(cleanName)}
+                          </h1>
+                          <p style="margin: 0; color: #cbd5e1; font-size: 13px;">
+                            Prepared exclusively for <strong>${escapeHtml(cleanCompany)}</strong>
+                          </p>
+                        </td>
+                        <td align="right" valign="top" style="padding-left: 12px;">
+                          <div style="background-color: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; padding: 8px 12px; text-align: right;">
+                            <div style="color: #fdba74; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;">Inquiry Ref</div>
+                            <div style="color: #ffffff; font-size: 14px; font-weight: 700; font-family: monospace;">${escapeHtml(referenceId)}</div>
+                          </div>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Quick Meta Strip -->
+                <tr>
+                  <td style="background-color: #fff7ed; padding: 12px 28px; border-bottom: 1px solid #fed7aa;">
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="font-size: 12px; color: #7c2d12;">
+                      <tr>
+                        <td><strong>Date:</strong> ${escapeHtml(submittedDate)}</td>
+                        <td align="center"><strong>Est. Users:</strong> ${escapeHtml(cleanUsers)}</td>
+                        <td align="right"><strong>Model:</strong> ${escapeHtml(planMeta.optionLabel)}</td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <!-- Body Content -->
+                <tr>
+                  <td style="padding: 26px 28px;">
+                    <p style="margin: 0 0 18px 0; font-size: 14.5px; line-height: 1.6; color: #334155;">
+                      We appreciate you exploring <strong>SYN ERP 10</strong> for your organisation. Below is a complete overview of your selected commercial &amp; engagement model along with what happens next.
+                    </p>
+
+                    <!-- Selected Plan Card -->
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #fffaf5; border: 1px solid #fed7aa; border-left: 4px solid #ea580c; border-radius: 8px; margin-bottom: 20px;">
+                      <tr>
+                        <td style="padding: 18px 20px;">
+                          <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                            <tr>
+                              <td>
+                                <span style="display: inline-block; background-color: #ffedd5; color: #c2410c; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 4px; text-transform: uppercase; letter-spacing: 0.05em;">
+                                  ${escapeHtml(planMeta.optionLabel)} &bull; ${escapeHtml(planMeta.tagLine)}
+                                </span>
+                                <h2 style="margin: 8px 0 6px 0; color: #0f172a; font-size: 18px; font-weight: 700;">
+                                  ${escapeHtml(cleanPlan)}
+                                </h2>
+                              </td>
+                            </tr>
+                          </table>
+                          <p style="margin: 0 0 12px 0; font-size: 13.5px; color: #475569; line-height: 1.55;">
+                            ${escapeHtml(planMeta.summary)}
+                          </p>
+
+                          <div style="background-color: #ffffff; border: 1px solid #fed7aa; border-radius: 6px; padding: 10px 12px; margin-bottom: 12px;">
+                            <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #c2410c;">Customisation Level</div>
+                            <div style="font-size: 14px; font-weight: 700; color: #0f172a; margin-top: 2px;">${escapeHtml(planMeta.customisationLevel)}</div>
+                          </div>
+
+                          <div style="font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #475569; margin-bottom: 6px;">
+                            Included Scope &amp; Highlights
+                          </div>
+                          <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                            ${highlightsListHtml}
+                          </table>
+
+                          <p style="margin: 12px 0 0 0; font-size: 13px; color: #475569;">
+                            <strong>Best Suited For:</strong> ${escapeHtml(planMeta.bestSuitedFor)}
+                          </p>
+                        </td>
+                      </tr>
+                    </table>
+
+                    <!-- Proposal Commitments -->
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 20px;">
+                      <tr>
+                        <td style="padding: 16px 20px;">
+                          <div style="font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #0f172a; margin-bottom: 8px;">
+                            Commercial Proposal Clarity
+                          </div>
+                          <ul style="margin: 0; padding-left: 18px;">
+                            ${proposalTermsHtml}
+                          </ul>
+                        </td>
+                      </tr>
+                    </table>
+
+                    <!-- Submitted Requirements Recap -->
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 22px; font-size: 13px;">
+                      <tr>
+                        <td colspan="2" style="background-color: #f1f5f9; padding: 10px 14px; font-weight: 700; color: #0f172a; border-bottom: 1px solid #e2e8f0;">
+                          Your Submitted Inquiry Details
+                        </td>
+                      </tr>
+                      <tr>
+                        <td width="38%" style="padding: 9px 14px; color: #64748b; border-bottom: 1px solid #f1f5f9;"><strong>Company</strong></td>
+                        <td style="padding: 9px 14px; color: #0f172a; border-bottom: 1px solid #f1f5f9;">${escapeHtml(cleanCompany)}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 9px 14px; color: #64748b; border-bottom: 1px solid #f1f5f9;"><strong>Contact Number</strong></td>
+                        <td style="padding: 9px 14px; color: #0f172a; border-bottom: 1px solid #f1f5f9;">${escapeHtml(cleanMobile)}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 9px 14px; color: #64748b; border-bottom: 1px solid #f1f5f9;"><strong>Estimated Users</strong></td>
+                        <td style="padding: 9px 14px; color: #0f172a; border-bottom: 1px solid #f1f5f9;">${escapeHtml(cleanUsers)}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 9px 14px; color: #64748b;"><strong>Requirements</strong></td>
+                        <td style="padding: 9px 14px; color: #0f172a;">${escapeHtml(cleanReq)}</td>
+                      </tr>
+                    </table>
+
+                    <!-- What Happens Next CTA -->
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-bottom: 18px;">
+                      <tr>
+                        <td style="padding: 16px 20px; background: linear-gradient(135deg, #ea580c 0%, #f97316 100%); border-radius: 8px; color: #ffffff;">
+                          <div style="font-size: 14px; font-weight: 700; margin-bottom: 4px;">What Happens Next?</div>
+                          <div style="font-size: 13px; line-height: 1.5; color: #fff7ed;">
+                            1. Our ERP specialist reviews your workflow &amp; user count (${escapeHtml(cleanUsers)}).<br/>
+                            2. We reach out to schedule a tailored walkthrough &amp; share a formal commercial proposal.
+                          </div>
+                          <div style="margin-top: 12px;">
+                            <a href="mailto:sales@synergy5m.com?subject=${encodeURIComponent(`Re: SYN ERP 10 Plan Inquiry [${referenceId}]`)}" style="display: inline-block; background-color: #ffffff; color: #c2410c; text-decoration: none; font-size: 12.5px; font-weight: 700; padding: 8px 16px; border-radius: 6px;">
+                              Reply to Our ERP Team &rarr;
+                            </a>
+                          </div>
+                        </td>
+                      </tr>
+                    </table>
+
+                    <p style="margin: 0; font-size: 13px; color: #475569; line-height: 1.6;">
+                      Warm regards,<br/>
+                      <strong style="color: #0f172a;">Synergy5M ERP Advisory Team</strong><br/>
+                      <a href="mailto:sales@synergy5m.com" style="color: #ea580c; text-decoration: none;">sales@synergy5m.com</a>
+                    </p>
+                  </td>
+                </tr>
+
+                <!-- Footer -->
+                <tr>
+                  <td style="background-color: #f1f5f9; padding: 14px 28px; text-align: center; font-size: 11.5px; color: #64748b; border-top: 1px solid #e2e8f0;">
+                    Synergy5M LLP &bull; SYN ERP 10 Enterprise Platform &bull; Automated confirmation for reference <strong>${escapeHtml(referenceId)}</strong>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </body>
+      </html>
+    `;
+
+    const teamMailHtml = `
+      <!DOCTYPE html>
+      <html>
+      <body style="margin: 0; padding: 0; background-color: #f8fafc; font-family: 'Segoe UI', Arial, sans-serif; color: #1e293b;">
+        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #f8fafc; padding: 24px 12px;">
+          <tr>
+            <td align="center">
+              <table width="620" border="0" cellspacing="0" cellpadding="0" style="max-width: 620px; width: 100%; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
+                <tr>
+                  <td style="background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding: 20px 24px; border-bottom: 4px solid #f97316;">
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                      <tr>
+                        <td>
+                          <span style="display: inline-block; background-color: #f97316; color: #ffffff; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 4px; text-transform: uppercase;">
+                            New ERP Plan Lead
+                          </span>
+                          <h2 style="margin: 8px 0 2px 0; color: #ffffff; font-size: 19px;">
+                            ${escapeHtml(cleanCompany)} &mdash; ${escapeHtml(cleanPlan)}
+                          </h2>
+                          <p style="margin: 0; color: #cbd5e1; font-size: 12.5px;">
+                            Submitted on ${escapeHtml(submittedDate)} &bull; Automatic customer confirmation email dispatched
+                          </p>
+                        </td>
+                        <td align="right" valign="top">
+                          <div style="background-color: rgba(255,255,255,0.1); border-radius: 6px; padding: 6px 10px; color: #ffffff; font-family: monospace; font-size: 13px; font-weight: 700;">
+                            ${escapeHtml(referenceId)}
+                          </div>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+
+                <tr>
+                  <td style="padding: 22px 24px;">
+                    <div style="background-color: #fff7ed; border-left: 4px solid #ea580c; padding: 12px 14px; border-radius: 4px; margin-bottom: 18px;">
+                      <div style="font-size: 12px; font-weight: 700; color: #c2410c; text-transform: uppercase;">Selected Plan &amp; Scope</div>
+                      <div style="font-size: 15px; font-weight: 700; color: #0f172a; margin-top: 2px;">
+                        ${escapeHtml(planMeta.optionLabel)}: ${escapeHtml(cleanPlan)}
+                      </div>
+                      <div style="font-size: 13px; color: #475569; margin-top: 2px;">
+                        Customisation: <strong>${escapeHtml(planMeta.customisationLevel)}</strong> &bull; Est. Users: <strong>${escapeHtml(cleanUsers)}</strong>
+                      </div>
+                    </div>
+
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13.5px; margin-bottom: 18px;">
+                      <tr>
+                        <td width="34%" style="padding: 10px 14px; background-color: #f8fafc; color: #475569; border-bottom: 1px solid #e2e8f0;"><strong>Reference ID</strong></td>
+                        <td style="padding: 10px 14px; font-family: monospace; color: #0f172a; border-bottom: 1px solid #e2e8f0;">${escapeHtml(referenceId)}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 10px 14px; background-color: #f8fafc; color: #475569; border-bottom: 1px solid #e2e8f0;"><strong>Client Name</strong></td>
+                        <td style="padding: 10px 14px; color: #0f172a; border-bottom: 1px solid #e2e8f0;">${escapeHtml(cleanName)}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 10px 14px; background-color: #f8fafc; color: #475569; border-bottom: 1px solid #e2e8f0;"><strong>Company Name</strong></td>
+                        <td style="padding: 10px 14px; color: #0f172a; border-bottom: 1px solid #e2e8f0;"><strong>${escapeHtml(cleanCompany)}</strong></td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 10px 14px; background-color: #f8fafc; color: #475569; border-bottom: 1px solid #e2e8f0;"><strong>Business Email</strong></td>
+                        <td style="padding: 10px 14px; border-bottom: 1px solid #e2e8f0;"><a href="mailto:${escapeHtml(cleanEmail)}" style="color: #ea580c; text-decoration: none;">${escapeHtml(cleanEmail)}</a></td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 10px 14px; background-color: #f8fafc; color: #475569; border-bottom: 1px solid #e2e8f0;"><strong>Mobile Number</strong></td>
+                        <td style="padding: 10px 14px; color: #0f172a; border-bottom: 1px solid #e2e8f0;">${escapeHtml(cleanMobile)}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 10px 14px; background-color: #f8fafc; color: #475569; border-bottom: 1px solid #e2e8f0;"><strong>Estimated Users</strong></td>
+                        <td style="padding: 10px 14px; color: #0f172a; border-bottom: 1px solid #e2e8f0;">${escapeHtml(cleanUsers)}</td>
+                      </tr>
+                      <tr>
+                        <td valign="top" style="padding: 10px 14px; background-color: #f8fafc; color: #475569;"><strong>Requirements</strong></td>
+                        <td style="padding: 10px 14px; color: #0f172a; line-height: 1.5;">${escapeHtml(cleanReq)}</td>
+                      </tr>
+                    </table>
+
+                    <a href="mailto:${escapeHtml(cleanEmail)}?subject=${encodeURIComponent(`SYN ERP 10 Commercial Proposal – ${cleanCompany} [${referenceId}]`)}" style="display: inline-block; background-color: #ea580c; color: #ffffff; text-decoration: none; font-size: 13px; font-weight: 700; padding: 10px 18px; border-radius: 6px;">
+                      Reply to ${escapeHtml(cleanName)} &rarr;
+                    </a>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </body>
+      </html>
+    `;
+
+    dispatchEmailTasksInBackground([
+      {
+        mailOptions: {
+          from: `"Synergy5M ERP System" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+          to: cleanEmail,
+          replyTo: "sales@synergy5m.com",
+          subject: `SYN ERP 10 – Your Selected Plan Details (${cleanPlan}) [${referenceId}]`,
+          html: customerMailHtml,
+        },
+      },
+      {
+        mailOptions: {
+          from: `"Synergy5M ERP System" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+          to: ["sales@synergy5m.com", "accounts@synergy5m.com"],
+          replyTo: cleanEmail,
+          subject: `New SYN ERP 10 Plan Inquiry: ${cleanCompany} — ${cleanPlan}`,
+          html: teamMailHtml,
+        },
+      },
+    ]);
+
+    await recordDpdpConsentAudit({
+      formType: "subscription_inquiry",
+      email: cleanEmail,
+      companyName: cleanCompany,
+      consentGiven: Boolean(req.body.dpdpConsent),
+      consentTimestamp: req.body.dpdpConsentAt,
+      req,
+    });
+
+    return res.status(201).json({
+      success: true,
+      referenceId,
+      message: `Thank you! Full details for ${cleanPlan} have been sent to ${cleanEmail} and our team will contact you shortly.`,
+    });
+  } catch (error) {
+    console.error("Error processing SubscriptionInquiry:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to submit plan inquiry. Please try again.",
+    });
+  }
+});
+
 // -------------------------------------------------------------
 // DPDP Act 2023 Data Principal Rights & Grievance Endpoints
 // -------------------------------------------------------------
@@ -1143,16 +1631,38 @@ app.get("/api/admin/privacy-requests", verifyAdminToken, async (req, res) => {
 // Admin Endpoints (Directly Mounted on app)
 // -------------------------------------------------------------
 
+function safeConstantTimeStringEqual(a, b) {
+  const hashA = crypto.createHash("sha256").update(String(a ?? ""), "utf8").digest();
+  const hashB = crypto.createHash("sha256").update(String(b ?? ""), "utf8").digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
 // 1. Admin Login (With JWT & Rate Limiting)
-app.post("/api/admin/login", loginLimiter, (req, res) => {
+app.post("/api/admin/login", loginLimiter, async (req, res) => {
   const { username, password } = req.body || {};
 
-  const inputUser = (username || "").trim();
-  const inputPass = (password || "").trim();
-  const adminUser = (process.env.ADMIN_USER || "admin").trim();
-  const adminPass = (process.env.ADMIN_PASSWORD || "admin123").trim();
+  const inputUser = typeof username === "string" ? username.trim() : "";
+  const inputPass = typeof password === "string" ? password.trim() : "";
+  const adminUser = (process.env.ADMIN_USER || "").trim();
+  const adminPassHash = (process.env.ADMIN_PASSWORD_HASH || "").trim();
+  const adminPass = (process.env.ADMIN_PASSWORD || "").trim();
 
-  if (inputUser === adminUser && inputPass === adminPass) {
+  if (!adminUser || (!adminPassHash && !adminPass)) {
+    return res.status(503).json({
+      success: false,
+      message: "Admin authentication is not configured on the server.",
+    });
+  }
+
+  const userMatches = safeConstantTimeStringEqual(inputUser, adminUser);
+  let passMatches = false;
+  if (adminPassHash) {
+    passMatches = await bcrypt.compare(inputPass, adminPassHash);
+  } else {
+    passMatches = safeConstantTimeStringEqual(inputPass, adminPass);
+  }
+
+  if (userMatches && passMatches) {
     const token = generateAdminToken(adminUser);
     return res.json({
       success: true,
@@ -1274,7 +1784,7 @@ app.get("/api/admin/enquiries", verifyAdminToken, async (req, res) => {
     });
   } catch (err) {
     console.error("Fetch records error:", err);
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(500).json({ success: false, message: "Failed to load enquiries." });
   }
 });
 
@@ -1423,11 +1933,11 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
       <div style="font-family: Arial, sans-serif; color: #222; max-width: 600px; border: 1px solid #e0e0e0; border-radius: 8px; padding: 24px; background-color: #ffffff; margin: 0 auto;">
         <h2 style="color: #0b5ed7; margin-top: 0;">Account Approved - Synergy 5M LLP</h2>
         
-        <p style="font-size: 14px; line-height: 1.5;">Dear <strong>${recipientName || "Valued Partner"}</strong>,</p>
+        <p style="font-size: 14px; line-height: 1.5;">Dear <strong>${escapeHtml(recipientName || "Valued Partner")}</strong>,</p>
         
         <p style="font-size: 14px; line-height: 1.5;">
           Your request for <strong>${isErp ? "SYN ERP 10" : "Buyer-Seller Portal"}</strong> has been officially approved. 
-          ${isErp ? `Your trial plan is <strong>${trialDays} Days</strong>, valid from <strong>${startDateStr}</strong> to <strong>${endDateStr}</strong>.` : ""}
+          ${isErp ? `Your trial plan is <strong>${trialDays} Days</strong>, valid from <strong>${escapeHtml(startDateStr)}</strong> to <strong>${escapeHtml(endDateStr)}</strong>.` : ""}
           Your login credentials are ready:
         </p>
 
@@ -1437,11 +1947,11 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
             <a href="${portalUrl}" target="_blank" style="color: #0b5ed7; text-decoration: underline;">${portalUrl}</a>
           </p>
           <p style="margin: 0 0 8px 0; font-size: 13.5px;">
-            <strong>Username / Email:</strong> ${email.trim()}
+            <strong>Username / Email:</strong> ${escapeHtml(email.trim())}
           </p>
           <p style="margin: 0; font-size: 13.5px;">
             <strong>Temporary Password:</strong> 
-            <span style="font-family: monospace; font-size: 15px; background: #ffffff; padding: 3px 8px; border: 1px solid #ccd0d4; border-radius: 4px; font-weight: 600;">${generatedPassword}</span>
+            <span style="font-family: monospace; font-size: 15px; background: #ffffff; padding: 3px 8px; border: 1px solid #ccd0d4; border-radius: 4px; font-weight: 600;">${escapeHtml(generatedPassword)}</span>
           </p>
         </div>
 
@@ -1479,7 +1989,6 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
       await transporter.sendMail({
         from: `"Synergy5M Approvals" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
         to: email.trim(),
-        cc: ["accounts@synergy5m.com"],
         subject: `Your Account has been Approved - ${isErp ? "SYN ERP 10" : "Buyer_Seller_Portal"}`,
         html: mailHtml,
       });
@@ -2125,16 +2634,16 @@ app.post('/api/send-enquiry-email', verifyAdminToken, async (req, res) => {
       const tasks = [];
       for (const buyer of buyers) {
         const detailsRows = `
-                    <tr><td style="color: #ea580c; width: 35%; font-weight: 600;">Enquiry No:</td><td style="color: #1e293b; font-weight: 700;">${buyer.EnqNo || 'N/A'}</td></tr>
-                    <tr><td style="color: #ea580c; font-weight: 600;">Product Name:</td><td style="color: #1e293b; font-weight: 700;">${buyer.ProdName}</td></tr>
-                    <tr><td style="color: #ea580c; font-weight: 600;">Category:</td><td style="color: #334155;">${buyer.ProdCat || 'N/A'}</td></tr>
-                    <tr><td style="color: #ea580c; font-weight: 600;">Grade / Specs:</td><td style="color: #334155;">${buyer.Grade || 'Standard'}</td></tr>
-                    <tr><td style="color: #ea580c; font-weight: 600;">HSN:</td><td style="color: #334155;">${buyer.HSN || 'Standard'}</td></tr>
-                    <tr><td style="color: #ea580c; font-weight: 600;">Payment Terms:</td><td style="color: #334155;">${buyer.PayTerms || 'Standard'}</td></tr>
-                    <tr><td style="color: #ea580c; font-weight: 600;">Required Qty:</td><td style="color: #ea580c; font-weight: 700;">${buyer.ReqQty} ${buyer.UOM}</td></tr>
-                    <tr><td style="color: #ea580c; font-weight: 600;">Delivery Location:</td><td style="color: #334155;">${buyer.DelLoc || 'CIF'} (${buyer.ReqDelDate || 'Domestic'})</td></tr>
-                    <tr><td style="color: #ea580c; font-weight: 600;">Region:</td><td style="color: #334155;">${buyer.DomImport || 'Standard'}</td></tr>
-                    <tr><td style="color: #ea580c; font-weight: 600;">Enquiry Valid Till:</td><td style="color: #334155;">${buyer.EnqValDate || 'Standard'}</td></tr>
+                    <tr><td style="color: #ea580c; width: 35%; font-weight: 600;">Enquiry No:</td><td style="color: #1e293b; font-weight: 700;">${escapeHtml(buyer.EnqNo || 'N/A')}</td></tr>
+                    <tr><td style="color: #ea580c; font-weight: 600;">Product Name:</td><td style="color: #1e293b; font-weight: 700;">${escapeHtml(buyer.ProdName)}</td></tr>
+                    <tr><td style="color: #ea580c; font-weight: 600;">Category:</td><td style="color: #334155;">${escapeHtml(buyer.ProdCat || 'N/A')}</td></tr>
+                    <tr><td style="color: #ea580c; font-weight: 600;">Grade / Specs:</td><td style="color: #334155;">${escapeHtml(buyer.Grade || 'Standard')}</td></tr>
+                    <tr><td style="color: #ea580c; font-weight: 600;">HSN:</td><td style="color: #334155;">${escapeHtml(buyer.HSN || 'Standard')}</td></tr>
+                    <tr><td style="color: #ea580c; font-weight: 600;">Payment Terms:</td><td style="color: #334155;">${escapeHtml(buyer.PayTerms || 'Standard')}</td></tr>
+                    <tr><td style="color: #ea580c; font-weight: 600;">Required Qty:</td><td style="color: #ea580c; font-weight: 700;">${escapeHtml(buyer.ReqQty)} ${escapeHtml(buyer.UOM)}</td></tr>
+                    <tr><td style="color: #ea580c; font-weight: 600;">Delivery Location:</td><td style="color: #334155;">${escapeHtml(buyer.DelLoc || 'CIF')} (${escapeHtml(buyer.ReqDelDate || 'Domestic')})</td></tr>
+                    <tr><td style="color: #ea580c; font-weight: 600;">Region:</td><td style="color: #334155;">${escapeHtml(buyer.DomImport || 'Standard')}</td></tr>
+                    <tr><td style="color: #ea580c; font-weight: 600;">Enquiry Valid Till:</td><td style="color: #334155;">${escapeHtml(buyer.EnqValDate || 'Standard')}</td></tr>
                 `;
 
         for (const vendor of vendors) {
@@ -3151,7 +3660,7 @@ app.post('/api/supply-offer/submit', publicFormLimiter, async (req, res) => {
                   `);
 
                 if (ba.BuyerEmail) {
-                  const verifyUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(ba.AllocationRef)}`;
+                  const verifyUrl = buildSignedBuyerOfferUrl(appBaseUrl, ba.AllocationRef);
                   const currencySym = safeCurrency === 'USD' ? '$' : '₹';
                   const revBuyerMail = {
                     from: `"Synergy5M Procurement Consortium" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
@@ -4441,7 +4950,7 @@ async function upsertBuyerAllocationForQuoteAndEnquiry({ pool, quote, enq, rfqRe
 // Strict zero-seller-disclosure consolidated email when Admin sends 1 or more received quotations to a registered buyer
 function buildConsolidatedBuyerQuotesEmailHtml({ buyer, productName, rfqReference, options = [], appBaseUrl = 'https://synergy5m.com', customMessage = '' }) {
   const primaryRef = options[0]?.AllocationRef || '';
-  const portalUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(primaryRef)}`;
+  const portalUrl = buildSignedBuyerOfferUrl(appBaseUrl, primaryRef);
 
   const rowsHtml = options.map((opt, idx) => {
     const seq = opt.OfferSequence || idx + 1;
@@ -4451,7 +4960,7 @@ function buildConsolidatedBuyerQuotesEmailHtml({ buyer, productName, rfqReferenc
     const total = opt.Currency === 'USD'
       ? `$${opt.TotalEstimatedValue}`
       : `₹${Number(opt.TotalEstimatedValue).toLocaleString('en-IN')}`;
-    const optionUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(opt.AllocationRef)}`;
+    const optionUrl = buildSignedBuyerOfferUrl(appBaseUrl, opt.AllocationRef);
 
     return `
       <tr style="border-bottom: 1px solid #e2e8f0; background-color: ${idx % 2 === 0 ? '#ffffff' : '#f8fafc'};">
@@ -4531,7 +5040,7 @@ function buildConsolidatedBuyerQuotesEmailHtml({ buyer, productName, rfqReferenc
 
                   ${customMessage ? `
                     <div style="background-color: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; padding: 12px 14px; margin-bottom: 18px; font-size: 13px; color: #9a3412;">
-                      <strong>Sourcing Desk Note:</strong> ${customMessage}
+                      <strong>Sourcing Desk Note:</strong> ${escapeHtml(customMessage)}
                     </div>
                   ` : ''}
 
@@ -4586,13 +5095,13 @@ function buildConsolidatedBuyerQuotesEmailHtml({ buyer, productName, rfqReferenc
 
 // Helper to build a clean buyer offer email with optional multi-offer cross-link & negotiation acceptance notice
 function buildBuyerOfferEmailHtml({ alloc, firstOffer = null, offerNumber = 1, appBaseUrl = 'https://synergy5m.com', isRevisedNegotiation = false }) {
-  const viewOfferUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(alloc.AllocationRef)}`;
+  const viewOfferUrl = buildSignedBuyerOfferUrl(appBaseUrl, alloc.AllocationRef);
   const unitPriceDisplay = alloc.Currency === 'USD' ? `$${alloc.OfferedUnitPrice}` : `₹${Number(alloc.OfferedUnitPrice).toLocaleString('en-IN')}`;
   const totalEstDisplay = alloc.Currency === 'USD' ? `$${alloc.TotalEstimatedValue}` : `₹${Number(alloc.TotalEstimatedValue).toLocaleString('en-IN')}`;
 
   let linkedOfferBlockHtml = '';
   if (firstOffer && firstOffer.AllocationRef) {
-    const firstOfferUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(firstOffer.AllocationRef)}`;
+    const firstOfferUrl = buildSignedBuyerOfferUrl(appBaseUrl, firstOffer.AllocationRef);
     const firstPriceDisplay = firstOffer.Currency === 'USD'
       ? `$${firstOffer.OfferedUnitPrice}`
       : `₹${Number(firstOffer.OfferedUnitPrice).toLocaleString('en-IN')}`;
@@ -4646,7 +5155,7 @@ function buildBuyerOfferEmailHtml({ alloc, firstOffer = null, offerNumber = 1, a
         </div>
         <p style="font-size: 13px; color: #15803d; margin: 0; line-height: 1.5;">
           Your negotiation request has been approved by the Synergy5M Consortium sourcing desk and confidentially communicated to the supplier (your company name, email, and contact details remain strictly undisclosed).
-          ${alloc.AdminNegotiationResponse ? `<br/><strong>Consortium Response:</strong> ${alloc.AdminNegotiationResponse}` : ''}
+          ${alloc.AdminNegotiationResponse ? `<br/><strong>Consortium Response:</strong> ${escapeHtml(alloc.AdminNegotiationResponse)}` : ''}
         </p>
       </div>
     `;
@@ -4664,7 +5173,7 @@ function buildBuyerOfferEmailHtml({ alloc, firstOffer = null, offerNumber = 1, a
       <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Consortium Offer Ready: ${alloc.ProductName}</title>
+        <title>Consortium Offer Ready: ${escapeHtml(alloc.ProductName)}</title>
       </head>
       <body style="margin: 0; padding: 0; background-color: #fff7ed; font-family: 'Inter', Helvetica, Arial, sans-serif; color: #334155;">
         <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #fff7ed; padding: 30px 0;">
@@ -4698,14 +5207,14 @@ function buildBuyerOfferEmailHtml({ alloc, firstOffer = null, offerNumber = 1, a
                     </div>
                     
                     <h2 style="color: #0f172a; font-size: 20px; margin: 0 0 14px 0; font-weight: 700;">
-                      Great News, ${alloc.BuyerCompanyName || alloc.BuyerContactPerson || 'Partner'}!
+                      Great News, ${escapeHtml(alloc.BuyerCompanyName || alloc.BuyerContactPerson || 'Partner')}!
                     </h2>
 
                     ${negotiationBannerHtml}
                     ${linkedOfferBlockHtml}
 
                     <p style="font-size: 14.5px; line-height: 1.6; color: #475569; margin: 0 0 20px 0;">
-                      Your purchase requirement for <strong>${alloc.ProductName}</strong> was aggregated with compatible industrial buyers in the Synergy5M Consortium pool (${alloc.TotalPoolDemand} ${alloc.Uom} total pooled demand).
+                      Your purchase requirement for <strong>${escapeHtml(alloc.ProductName)}</strong> was aggregated with compatible industrial buyers in the Synergy5M Consortium pool (${escapeHtml(alloc.TotalPoolDemand)} ${escapeHtml(alloc.Uom)} total pooled demand).
                     </p>
 
                     <p style="font-size: 14.5px; line-height: 1.6; color: #475569; margin: 0 0 24px 0;">
@@ -4719,7 +5228,7 @@ function buildBuyerOfferEmailHtml({ alloc, firstOffer = null, offerNumber = 1, a
                           <table width="100%" border="0" cellspacing="0" cellpadding="6" style="font-size: 13.5px;">
                             <tr>
                               <td style="color: #64748b; width: 40%; font-weight: 600;">Product:</td>
-                              <td style="color: #0f172a; font-weight: 700;">${alloc.ProductName} (${alloc.Grade || 'Standard Grade'})</td>
+                              <td style="color: #0f172a; font-weight: 700;">${escapeHtml(alloc.ProductName)} (${escapeHtml(alloc.Grade || 'Standard Grade')})</td>
                             </tr>
                             <tr>
                               <td style="color: #64748b; font-weight: 600;">Your Allocated Volume:</td>
@@ -4743,15 +5252,15 @@ function buildBuyerOfferEmailHtml({ alloc, firstOffer = null, offerNumber = 1, a
                             </tr>
                             <tr>
                               <td style="color: #64748b; font-weight: 600;">Payment Terms:</td>
-                              <td style="color: #334155;">${alloc.SupplierPaymentTerms || 'Direct Supplier Terms'}</td>
+                              <td style="color: #334155;">${escapeHtml(alloc.SupplierPaymentTerms || 'Direct Supplier Terms')}</td>
                             </tr>
                             <tr>
                               <td style="color: #64748b; font-weight: 600;">Turnaround / Lead Time:</td>
-                              <td style="color: #334155;">${alloc.DeliveryLeadTimeDays ? `${alloc.DeliveryLeadTimeDays} Days` : 'Standard Ready Dispatch'}</td>
+                              <td style="color: #334155;">${alloc.DeliveryLeadTimeDays ? `${escapeHtml(alloc.DeliveryLeadTimeDays)} Days` : 'Standard Ready Dispatch'}</td>
                             </tr>
                             <tr>
                               <td style="color: #64748b; font-weight: 600;">Delivery Destination:</td>
-                              <td style="color: #334155;">📍 ${alloc.DeliveryLocation}</td>
+                              <td style="color: #334155;">📍 ${escapeHtml(alloc.DeliveryLocation)}</td>
                             </tr>
                           </table>
                         </td>
@@ -4949,17 +5458,25 @@ app.delete('/api/buyer-allocations/:ref', verifyAdminToken, async (req, res) => 
 
 // Fetch single buyer allocation for public/buyer offer view (STRICT PRIVACY: Seller info masked)
 // Also returns linkedOffers for the same EnquiryId + RfqReference so Offer #2 links cleanly back to Offer #1
-app.get('/api/buyer-allocations/view/:ref', async (req, res) => {
+app.get('/api/buyer-allocations/view/:ref', publicFormLimiter, async (req, res) => {
   try {
+    const ref = String(req.params.ref || '').trim();
+    const adminCheck = isValidAdminRequest(req);
+    if (!ref || (!adminCheck.valid && !verifyBuyerOfferRef(ref, req.query.sig))) {
+      return res.status(404).json({ success: false, notFound: true, message: 'Allocation offer not found or link has expired.' });
+    }
+
     const pool = await poolPromise;
     if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
 
     await ensureBuyerAllocationsTable(pool);
     await cleanupOrphanedBuyerAllocations(pool);
 
-    const ref = req.params.ref;
     const request = pool.request();
     request.input('Ref', sql.NVarChar(100), ref);
+    const refWhereSql = adminCheck.valid
+      ? '(ba.AllocationRef = @Ref OR CAST(ba.Id AS NVARCHAR(50)) = @Ref)'
+      : 'ba.AllocationRef = @Ref';
 
     const result = await request.query(`
       SELECT 
@@ -5013,7 +5530,7 @@ app.get('/api/buyer-allocations/view/:ref', async (req, res) => {
       FROM [dbo].[BuyerAllocations] ba
       INNER JOIN [dbo].[SupplyOfffertbl] s ON s.OfferReference = ba.OfferReference
       INNER JOIN [dbo].[CollectiveEnquiries] ce ON ce.Id = ba.EnquiryId AND (ce.Status IS NULL OR ce.Status <> 'Cancelled')
-      WHERE ba.AllocationRef = @Ref OR CAST(ba.Id AS NVARCHAR(50)) = @Ref
+      WHERE ${refWhereSql}
     `);
 
     const record = result.recordset[0];
@@ -5059,7 +5576,8 @@ app.get('/api/buyer-allocations/view/:ref', async (req, res) => {
     const linkedOffers = (linkedRes.recordset || []).map((item, idx) => ({
       ...item,
       OfferSequence: item.OfferSequence || idx + 1,
-      SourcingPartner: `Verified Consortium Supplier #${item.OfferSequence || idx + 1}`
+      SourcingPartner: `Verified Consortium Supplier #${item.OfferSequence || idx + 1}`,
+      sig: signBuyerOfferRef(item.AllocationRef),
     }));
 
     return res.json({ success: true, data: record, linkedOffers });
@@ -5428,16 +5946,21 @@ function sanitizeCommercialNoteForCounterparty(text) {
 
 // Buyer response endpoint: Accept, Decline, or Request Negotiation
 // Sends confidential status emails to BOTH Buyer (seller masked) and Seller (buyer masked), plus Admin alert
-app.post('/api/buyer-allocations/respond', async (req, res) => {
+app.post('/api/buyer-allocations/respond', publicFormLimiter, async (req, res) => {
   try {
     const pool = await poolPromise;
     if (!pool) return res.status(500).json({ success: false, message: 'Database connection unavailable.' });
 
     await ensureBuyerAllocationsTable(pool);
 
-    const { allocationRef, response, remarks, negotiatedPrice, negotiatedTerms, approvedQuantity } = req.body;
+    const { allocationRef, response, remarks, negotiatedPrice, negotiatedTerms, approvedQuantity, sig } = req.body;
     if (!allocationRef || !response) {
       return res.status(400).json({ success: false, message: 'allocationRef and response are required.' });
+    }
+
+    const adminCheck = isValidAdminRequest(req);
+    if (!adminCheck.valid && !verifyBuyerOfferRef(String(allocationRef).trim(), sig)) {
+      return res.status(403).json({ success: false, message: 'Invalid or missing offer authorization signature.' });
     }
 
     const allowedResponses = ['accept', 'decline', 'negotiate'];
@@ -5447,8 +5970,12 @@ app.post('/api/buyer-allocations/respond', async (req, res) => {
 
     // Fetch existing record for context & email alert
     const curReq = pool.request();
-    curReq.input('Ref', sql.NVarChar(100), allocationRef);
-    const curRes = await curReq.query(`SELECT TOP 1 * FROM [dbo].[BuyerAllocations] WHERE AllocationRef = @Ref OR CAST(Id AS NVARCHAR(50)) = @Ref`);
+    curReq.input('Ref', sql.NVarChar(100), String(allocationRef).trim());
+    const curRes = await curReq.query(
+      adminCheck.valid
+        ? `SELECT TOP 1 * FROM [dbo].[BuyerAllocations] WHERE AllocationRef = @Ref OR CAST(Id AS NVARCHAR(50)) = @Ref`
+        : `SELECT TOP 1 * FROM [dbo].[BuyerAllocations] WHERE AllocationRef = @Ref`
+    );
     const alloc = curRes.recordset[0];
     if (!alloc) {
       return res.status(404).json({ success: false, message: 'Allocation offer not found.' });
@@ -5545,7 +6072,7 @@ app.post('/api/buyer-allocations/respond', async (req, res) => {
     }
 
     const emailTasks = [];
-    const portalUrl = `${appBaseUrl}/buyer/offer/${encodeURIComponent(alloc.AllocationRef)}`;
+    const portalUrl = buildSignedBuyerOfferUrl(appBaseUrl, alloc.AllocationRef);
     const optionLabel = `Supplier Option #${alloc.OfferSequence || 1}`;
     const maskedBuyerLabel = `Verified Consortium Buyer #BUYER-${alloc.EnquiryId}`;
     const maskedBuyerDest = alloc.DeliveryLocation || alloc.Region || 'Domestic';

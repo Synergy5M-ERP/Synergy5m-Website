@@ -1,17 +1,9 @@
 require('dotenv').config();
 const express = require('express');
-const sql = require('mssql');
 const axios = require('axios'); // npm install axios
+const { sql, poolPromise } = require('./db');
 const { verifyAdminToken } = require('./auth');
 const router = express.Router();
-
-const dbConfig = {
-    user: process.env.DB_USER,
-    password: process.env.DB_PASSWORD,
-    server: process.env.DB_SERVER,
-    database: process.env.DB_NAME,
-    options: { encrypt: true, enableArithAbort: true }
-};
 
 const WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN;
 const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID;
@@ -20,24 +12,37 @@ const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID;
  * Endpoint to broadcast WhatsApp messages to multiple selected vendors
  */
 router.post('/api/whatsapp/broadcast', verifyAdminToken, async (req, res) => {
-    const { vendorIds, message } = req.body;
+    const { vendorIds, message } = req.body || {};
 
     if (!vendorIds) {
         return res.status(400).json({ success: false, message: 'No vendor IDs provided.' });
     }
+    if (typeof message !== 'string' || !message.trim()) {
+        return res.status(400).json({ success: false, message: 'Broadcast message text is required.' });
+    }
 
-    // Parse vendorIds if sent as a JSON string or array
-    const parsedIds = typeof vendorIds === 'string' ? JSON.parse(vendorIds) : vendorIds;
+    let parsedIds;
+    try {
+        parsedIds = typeof vendorIds === 'string' ? JSON.parse(vendorIds) : vendorIds;
+    } catch (e) {
+        return res.status(400).json({ success: false, message: 'Invalid vendorIds JSON format.' });
+    }
+    if (!Array.isArray(parsedIds)) {
+        return res.status(400).json({ success: false, message: 'vendorIds must be an array.' });
+    }
 
     try {
-        await sql.connect(dbConfig);
+        const pool = await poolPromise;
+        if (!pool) {
+            return res.status(503).json({ success: false, message: 'Database service unavailable.' });
+        }
         const validIds = parsedIds.map(id => parseInt(id, 10)).filter(id => !isNaN(id) && id > 0);
         if (!validIds.length) {
             return res.status(400).json({ success: false, message: 'Invalid vendor IDs.' });
         }
 
         // Fetch vendor details with parameterized query
-        const request = new sql.Request();
+        const request = pool.request();
         const paramNames = validIds.slice(0, 1000).map((id, index) => {
             const p = 'wid_' + index;
             request.input(p, sql.Int, id);

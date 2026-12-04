@@ -3,12 +3,14 @@ const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
 require("dotenv").config();
 
-// Ensure a strong secret key
+// Ensure a strong, independent secret key (never derived from login passwords)
+if (!process.env.JWT_SECRET && process.env.NODE_ENV === "production") {
+  throw new Error("FATAL: JWT_SECRET environment variable must be defined in production.");
+}
+
 const JWT_SECRET =
   process.env.JWT_SECRET ||
-  (process.env.ADMIN_PASSWORD
-    ? crypto.createHash("sha256").update(process.env.ADMIN_PASSWORD + (process.env.ADMIN_USER || "admin")).digest("hex")
-    : crypto.randomBytes(32).toString("hex"));
+  crypto.randomBytes(32).toString("hex");
 
 if (!process.env.JWT_SECRET) {
   console.warn("⚠️ NOTICE: JWT_SECRET not defined in .env; please define a persistent JWT_SECRET in production.");
@@ -36,12 +38,13 @@ function isValidAdminRequest(req) {
   let token = null;
   if (authHeader && authHeader.startsWith("Bearer ")) {
     token = authHeader.substring(7).trim();
-  } else if (req?.query?.token) {
-    token = String(req.query.token).trim();
   }
   if (!token) return { valid: false, admin: null };
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
+    if (!decoded || decoded.role !== "admin") {
+      return { valid: false, admin: null };
+    }
     return { valid: true, admin: decoded };
   } catch (e) {
     return { valid: false, admin: null };
@@ -137,6 +140,36 @@ function buildSignedOfferViewUrl(appBaseUrl, offerRef) {
 }
 
 /**
+ * Compute HMAC-SHA256 signature for viewing or responding to a Buyer Allocation offer.
+ */
+function signBuyerOfferRef(allocationRef) {
+  return crypto
+    .createHmac("sha256", LINK_SIGNING_SECRET)
+    .update(`buyer-offer:${String(allocationRef || "").trim()}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/**
+ * Verify `sig` query/body param for accessing or responding to a Buyer Allocation offer.
+ */
+function verifyBuyerOfferRef(allocationRef, sig) {
+  if (!allocationRef || !sig) return false;
+  const expected = signBuyerOfferRef(allocationRef);
+  return constantTimeHexEqual(String(sig).trim(), expected);
+}
+
+/**
+ * Build a tamper-evident signed URL for /buyer/offer/:allocationRef.
+ */
+function buildSignedBuyerOfferUrl(appBaseUrl, allocationRef) {
+  const cleanBase = String(appBaseUrl || "").replace(/\/$/, "");
+  const ref = String(allocationRef || "").trim();
+  const sig = signBuyerOfferRef(ref);
+  return `${cleanBase}/buyer/offer/${encodeURIComponent(ref)}?sig=${encodeURIComponent(sig)}`;
+}
+
+/**
  * Generate a signed JWT for Admin
  */
 function generateAdminToken(user) {
@@ -159,9 +192,6 @@ function verifyAdminToken(req, res, next) {
 
   if (authHeader && authHeader.startsWith("Bearer ")) {
     token = authHeader.substring(7).trim();
-  } else if (req.query && req.query.token) {
-    // Optional fallback for file downloads or event sources if needed
-    token = req.query.token;
   }
 
   if (!token) {
@@ -173,6 +203,12 @@ function verifyAdminToken(req, res, next) {
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
+    if (!decoded || decoded.role !== "admin") {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden. Admin role required.",
+      });
+    }
     req.admin = decoded;
     next();
   } catch (err) {
@@ -194,4 +230,7 @@ module.exports = {
   signOfferViewRef,
   verifyOfferViewRef,
   buildSignedOfferViewUrl,
+  signBuyerOfferRef,
+  verifyBuyerOfferRef,
+  buildSignedBuyerOfferUrl,
 };

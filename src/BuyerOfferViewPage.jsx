@@ -15,12 +15,14 @@ import {
 } from 'lucide-react';
 import './BuyerOfferViewPage.css';
 import NotFound404Page from './components/NotFound404Page';
+import { getAuthHeaders } from './AdminAuthGuard';
 
 export default function BuyerOfferViewPage() {
   const { allocationId } = useParams();
   const [searchParams] = useSearchParams();
 
   const refParam = allocationId || searchParams.get('id') || searchParams.get('ref');
+  const sigParam = searchParams.get('sig') || '';
 
   const [allocation, setAllocation] = useState(null);
   const [linkedOffers, setLinkedOffers] = useState([]);
@@ -50,7 +52,10 @@ export default function BuyerOfferViewPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/buyer-allocations/view/${encodeURIComponent(refParam)}`);
+      const sigQuery = sigParam ? `?sig=${encodeURIComponent(sigParam)}` : '';
+      const res = await fetch(`/api/buyer-allocations/view/${encodeURIComponent(refParam)}${sigQuery}`, {
+        headers: getAuthHeaders(),
+      });
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.message || 'Unable to load allocation offer.');
@@ -63,7 +68,7 @@ export default function BuyerOfferViewPage() {
     } finally {
       setLoading(false);
     }
-  }, [refParam]);
+  }, [refParam, sigParam]);
 
   useEffect(() => {
     fetchAllocation();
@@ -124,9 +129,10 @@ export default function BuyerOfferViewPage() {
     try {
       const res = await fetch('/api/buyer-allocations/respond', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           allocationRef: targetOffer.AllocationRef,
+          sig: targetOffer.sig || sigParam || undefined,
           response: responseType,
           remarks: buyerRemarks,
           negotiatedPrice: responseType === 'negotiate' ? negotiatedPrice : undefined,
@@ -274,7 +280,7 @@ export default function BuyerOfferViewPage() {
                 </div>
                 {firstOffer && (
                   <Link
-                    to={`/buyer/offer/${encodeURIComponent(firstOffer.AllocationRef)}`}
+                    to={`/buyer/offer/${encodeURIComponent(firstOffer.AllocationRef)}${firstOffer.sig ? `?sig=${encodeURIComponent(firstOffer.sig)}` : ''}`}
                     className="bov-linked-first-btn no-print"
                   >
                     <ExternalLink size={12} />
@@ -338,7 +344,7 @@ export default function BuyerOfferViewPage() {
                         )}
                         {!isCurrent ? (
                           <Link
-                            to={`/buyer/offer/${encodeURIComponent(item.AllocationRef)}`}
+                            to={`/buyer/offer/${encodeURIComponent(item.AllocationRef)}${item.sig ? `?sig=${encodeURIComponent(item.sig)}` : ''}`}
                             className="bov-linked-switch-link"
                             style={{ marginTop: 0, marginLeft: 'auto' }}
                           >
