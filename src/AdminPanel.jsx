@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useCallback } from "react";
-import { useNavigate } from "react-router-dom";
+import AdminLayout from "./components/AdminLayout";
+import AdminDashboardOverview from "./components/AdminDashboardOverview";
+import SubscriptionInquiriesPanel from "./components/SubscriptionInquiriesPanel";
 
 /* --- SVG Icons --- */
 const IconCheck = (props) => (
@@ -18,11 +20,7 @@ const IconLock = (props) => (
     <path d="M8 11V7.5a4 4 0 0 1 8 0V11" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
   </svg>
 );
-const IconLogout = (props) => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" {...props}>
-    <path d="M6 2H3.5A1.5 1.5 0 0 0 2 3.5v9A1.5 1.5 0 0 0 3.5 14H6M10.5 11.5L14 8L10.5 4.5M14 8H6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
+
 const IconInbox = (props) => (
   <svg width="34" height="34" viewBox="0 0 24 24" fill="none" {...props}>
     <path d="M4 13.5L6.2 5.8A1.5 1.5 0 0 1 7.65 4.75h8.7a1.5 1.5 0 0 1 1.45 1.05L20 13.5" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
@@ -52,7 +50,7 @@ const IconSearch = (props) => (
 
 
 export default function AdminPanel() {
-  const navigate = useNavigate();
+
 
   const [isAuthenticated, setIsAuthenticated] = useState(
     localStorage.getItem("admin_logged_in") === "true" && Boolean(localStorage.getItem("admin_token"))
@@ -62,7 +60,18 @@ export default function AdminPanel() {
   const [loginError, setLoginError] = useState("");
   const [showPassword, setShowPassword] = useState(false);
 
-  const [activeTab, setActiveTab] = useState("erp"); // "erp", "buyingselling"
+  const [activeTab, setActiveTab] = useState(() => {
+    try {
+      const tabParam = new URLSearchParams(window.location.search).get("tab");
+      return tabParam === "erp" || tabParam === "buyingselling" || tabParam === "subscription"
+        ? tabParam
+        : "dashboard";
+    } catch {
+      return "dashboard";
+    }
+  }); // "dashboard", "erp", "buyingselling", "subscription"
+  const [dashboardStats, setDashboardStats] = useState(null);
+  const [statsLoading, setStatsLoading] = useState(false);
   const [dataList, setDataList] = useState([]);
   const [loading, setLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
@@ -91,8 +100,34 @@ export default function AdminPanel() {
     setDataList([]);
   }, []);
 
+  const fetchDashboardStats = useCallback(async () => {
+    setStatsLoading(true);
+    try {
+      const token = localStorage.getItem("admin_token");
+      const res = await fetch("/api/admin/dashboard-stats", {
+        credentials: "include",
+        headers: {
+          Authorization: token ? `Bearer ${token}` : "",
+        },
+      });
+      if (res.status === 401 || res.status === 403) {
+        handleLogout();
+        return;
+      }
+      const json = await res.json();
+      if (json.success && json.stats) {
+        setDashboardStats(json.stats);
+      }
+    } catch (err) {
+      console.error("Failed to fetch dashboard stats:", err);
+    } finally {
+      setStatsLoading(false);
+    }
+  }, [handleLogout]);
+
   const fetchData = useCallback(
     async (type, pageNum, limitNum, searchVal, statusVal) => {
+      if (type !== "erp" && type !== "buyingselling") return;
       setLoading(true);
       try {
         const queryParams = new URLSearchParams({
@@ -135,6 +170,12 @@ export default function AdminPanel() {
 
   useEffect(() => {
     if (isAuthenticated) {
+      fetchDashboardStats();
+    }
+  }, [isAuthenticated, fetchDashboardStats]);
+
+  useEffect(() => {
+    if (isAuthenticated && (activeTab === "erp" || activeTab === "buyingselling")) {
       const delayDebounceFn = setTimeout(() => {
         fetchData(activeTab, page, pageSize, searchTerm, statusFilter);
       }, 250);
@@ -354,309 +395,338 @@ export default function AdminPanel() {
   const startRecord = paginationInfo.totalRecords === 0 ? 0 : (page - 1) * pageSize + 1;
   const endRecord = Math.min(page * pageSize, paginationInfo.totalRecords);
 
+  const topSectionTabs = (
+    <div style={styles.segmentedControl} role="tablist" aria-label="Admin section switcher">
+      <button
+        type="button"
+        onClick={() => setActiveTab("dashboard")}
+        style={{
+          border: "none",
+          padding: "7px 14px",
+          borderRadius: "7px",
+          cursor: "pointer",
+          fontSize: "12.5px",
+          fontWeight: 600,
+          background: activeTab === "dashboard" ? "#ffffff" : "transparent",
+          color: activeTab === "dashboard" ? "#0f2a47" : "#5b6570",
+          boxShadow: activeTab === "dashboard" ? "0 1px 3px rgba(20,24,28,0.08)" : "none",
+        }}
+      >
+        Dashboard
+      </button>
+      <button
+        type="button"
+        onClick={() => setActiveTab("erp")}
+        style={{
+          border: "none",
+          padding: "7px 14px",
+          borderRadius: "7px",
+          cursor: "pointer",
+          fontSize: "12.5px",
+          fontWeight: 600,
+          background: activeTab === "erp" ? "#ffffff" : "transparent",
+          color: activeTab === "erp" ? "#0f2a47" : "#5b6570",
+          boxShadow: activeTab === "erp" ? "0 1px 3px rgba(20,24,28,0.08)" : "none",
+        }}
+      >
+        ERP Requests
+      </button>
+      <button
+        type="button"
+        onClick={() => setActiveTab("buyingselling")}
+        style={{
+          border: "none",
+          padding: "7px 14px",
+          borderRadius: "7px",
+          cursor: "pointer",
+          fontSize: "12.5px",
+          fontWeight: 600,
+          background: activeTab === "buyingselling" ? "#ffffff" : "transparent",
+          color: activeTab === "buyingselling" ? "#0f2a47" : "#5b6570",
+          boxShadow: activeTab === "buyingselling" ? "0 1px 3px rgba(20,24,28,0.08)" : "none",
+        }}
+      >
+        Buying &amp; Selling
+      </button>
+      <button
+        type="button"
+        onClick={() => setActiveTab("subscription")}
+        style={{
+          border: "none",
+          padding: "7px 14px",
+          borderRadius: "7px",
+          cursor: "pointer",
+          fontSize: "12.5px",
+          fontWeight: 600,
+          background: activeTab === "subscription" ? "#ffffff" : "transparent",
+          color: activeTab === "subscription" ? "#0f2a47" : "#5b6570",
+          boxShadow: activeTab === "subscription" ? "0 1px 3px rgba(20,24,28,0.08)" : "none",
+        }}
+      >
+        Subscription Plans
+      </button>
+    </div>
+  );
+
+  const pageMeta =
+    activeTab === "dashboard"
+      ? { title: "Executive Dashboard", subtitle: "Live counts, pie charts, line trends & cross-module analytics" }
+      : activeTab === "erp"
+        ? { title: "ERP Trial Requests", subtitle: "Review, GST-validate, and approve SYN ERP 10 trial accounts" }
+        : activeTab === "subscription"
+          ? { title: "Subscription Plan Inquiries", subtitle: "View and delete SYN ERP 10 commercial model & costing inquiries" }
+          : { title: "Buying & Selling Enquiries", subtitle: "Manage Business Connect buyer & seller registrations" };
+
   return (
     <>
       <GlobalStyle />
-      <div style={styles.dashboardContainer}>
-        {/* Top bar */}
-        <div style={styles.topBar}>
-          <div style={styles.topBarLeft}>
-            <div style={styles.brandMarkSmall}>A</div>
-            <div>
-              <div style={styles.topBarTitle}>Synergy 5M</div>
-              <div style={styles.topBarSubtitle}>Admin panel</div>
-            </div>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <button
-              type="button"
-              onClick={() => navigate('/')}
-              style={styles.logoutBtn}
-            >
-              Website
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/admin/products/add')}
-              style={{
-                ...styles.logoutBtn,
-                background: "#0E7C86",
-                color: "#ffffff",
-                borderColor: "#0E7C86",
-                fontWeight: 600,
-              }}
-            >
-              Aggregate Product
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/vendor-emails')}
-              style={styles.logoutBtn}
-            >
-              ✉️ Email Dispatch
-            </button>
+      <AdminLayout
+        title={pageMeta.title}
+        subtitle={pageMeta.subtitle}
+        activeKey={activeTab}
+        onSelectTab={(tabId) => setActiveTab(tabId)}
+        onLogout={handleLogout}
+        headerActions={topSectionTabs}
+      >
+        {activeTab === "dashboard" ? (
+          <AdminDashboardOverview
+            stats={dashboardStats}
+            loading={statsLoading}
+            onRefresh={fetchDashboardStats}
+            onSelectTab={(tabId) => setActiveTab(tabId)}
+          />
+        ) : activeTab === "subscription" ? (
+          <SubscriptionInquiriesPanel
+            onUnauthorized={handleLogout}
+            onDeleted={fetchDashboardStats}
+          />
+        ) : (
+          <div>
+            {/* Header Controls: Tabs & Filters */}
+            <div style={styles.controlsHeader}>
+              <div style={styles.segmentedControl} role="radiogroup">
+                <label style={{ ...styles.segmentOption, ...(activeTab === "erp" ? styles.segmentOptionActive : {}) }}>
+                  <input
+                    type="radio"
+                    name="category"
+                    value="erp"
+                    checked={activeTab === "erp"}
+                    onChange={() => setActiveTab("erp")}
+                    style={styles.srOnlyInput}
+                  />
+                  ERP requests
+                  <span style={styles.segmentSubLabel}>TrialRequests</span>
+                </label>
+                <label style={{ ...styles.segmentOption, ...(activeTab === "buyingselling" ? styles.segmentOptionActive : {}) }}>
+                  <input
+                    type="radio"
+                    name="category"
+                    value="buyingselling"
+                    checked={activeTab === "buyingselling"}
+                    onChange={() => setActiveTab("buyingselling")}
+                    style={styles.srOnlyInput}
+                  />
+                  Buying &amp; selling
+                  <span style={styles.segmentSubLabel}>BusinessEnquiries</span>
+                </label>
+              </div>
 
-            <button
-              type="button"
-              onClick={() => navigate('/whatsapp')}
-              style={styles.logoutBtn}
-            >
-              Whatsapp Broadcast
-            </button>
+              {/* Filter Action Row */}
+              <div style={styles.filterBar}>
+                <div style={styles.paginationLeft}>
+                  <span>Showing <strong>{startRecord}</strong> - <strong>{endRecord}</strong> of <strong>{paginationInfo.totalRecords}</strong> entries</span>
+                  <div style={styles.perPageWrap}>
+                    <label htmlFor="per-page-select" style={{ fontSize: "12.5px", color: "#5B6570" }}>Rows:</label>
+                    <select
+                      id="per-page-select"
+                      value={pageSize}
+                      onChange={(e) => setPageSize(Number(e.target.value))}
+                      className="ap-input"
+                      style={styles.perPageSelect}
+                    >
+                      <option value={5}>5</option>
+                      <option value={10}>10</option>
+                      <option value={20}>20</option>
+                      <option value={50}>50</option>
+                    </select>
+                  </div>
+                </div>
 
-
-            <button
-              type="button"
-              onClick={() => navigate('/admin/email-history')}
-              style={styles.logoutBtn}
-            >
-              Email Tracker
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/enquiryMapper')}
-              style={styles.logoutBtn}
-            >
-              Buyer Seller Email
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/demo-req')}
-              style={styles.logoutBtn}
-            >
-              ERP Tracker
-            </button>
-            <button onClick={handleLogout} className="ap-logout-btn" style={styles.logoutBtn}>
-              <IconLogout /> Log out
-            </button>
-          </div>
-        </div>
-
-        <div style={styles.pageBody}>
-          {/* Header Controls: Tabs & Filters */}
-          <div style={styles.controlsHeader}>
-            <div style={styles.segmentedControl} role="radiogroup">
-              <label style={{ ...styles.segmentOption, ...(activeTab === "erp" ? styles.segmentOptionActive : {}) }}>
-                <input
-                  type="radio"
-                  name="category"
-                  value="erp"
-                  checked={activeTab === "erp"}
-                  onChange={() => setActiveTab("erp")}
-                  style={styles.srOnlyInput}
-                />
-                ERP requests
-                <span style={styles.segmentSubLabel}>TrialRequests</span>
-              </label>
-              <label style={{ ...styles.segmentOption, ...(activeTab === "buyingselling" ? styles.segmentOptionActive : {}) }}>
-                <input
-                  type="radio"
-                  name="category"
-                  value="buyingselling"
-                  checked={activeTab === "buyingselling"}
-                  onChange={() => setActiveTab("buyingselling")}
-                  style={styles.srOnlyInput}
-                />
-                Buying &amp; selling
-                <span style={styles.segmentSubLabel}>BusinessEnquiries</span>
-              </label>
-            </div>
-
-            {/* Filter Action Row */}
-            <div style={styles.filterBar}>
-              <div style={styles.paginationLeft}>
-                <span>Showing <strong>{startRecord}</strong> - <strong>{endRecord}</strong> of <strong>{paginationInfo.totalRecords}</strong> entries</span>
-                <div style={styles.perPageWrap}>
-                  <label htmlFor="per-page-select" style={{ fontSize: "12.5px", color: "#5B6570" }}>Rows:</label>
-                  <select
-                    id="per-page-select"
-                    value={pageSize}
-                    onChange={(e) => setPageSize(Number(e.target.value))}
+                <div style={styles.searchWrapper}>
+                  <IconSearch color="#788693" style={styles.searchIcon} />
+                  <input
+                    type="text"
+                    placeholder="Search company, name, GST, email..."
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
                     className="ap-input"
-                    style={styles.perPageSelect}
+                    style={styles.searchInput}
+                  />
+                  {searchTerm && (
+                    <button type="button" onClick={() => setSearchTerm("")} style={styles.clearSearchBtn}>
+                      <IconX color="#788693" />
+                    </button>
+                  )}
+                </div>
+
+                <div style={styles.filterDropdownWrap}>
+                  <select
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                    className="ap-input"
+                    style={styles.selectInput}
                   >
-                    <option value={5}>5</option>
-                    <option value={10}>10</option>
-                    <option value={20}>20</option>
-                    <option value={50}>50</option>
+                    <option value="All">All Statuses</option>
+                    <option value="Pending">Pending Verification</option>
+                    <option value="Approved">Approved</option>
+                    <option value="Rejected">Rejected</option>
                   </select>
                 </div>
               </div>
+            </div>
 
-              <div style={styles.searchWrapper}>
-                <IconSearch color="#788693" style={styles.searchIcon} />
-                <input
-                  type="text"
-                  placeholder="Search company, name, GST, email..."
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  className="ap-input"
-                  style={styles.searchInput}
-                />
-                {searchTerm && (
-                  <button type="button" onClick={() => setSearchTerm("")} style={styles.clearSearchBtn}>
-                    <IconX color="#788693" />
-                  </button>
-                )}
-              </div>
+            {/* Table Container with max height 500px and vertical scrollbar */}
+            <div style={styles.tableWrapper}>
+              {loading ? (
+                <div style={styles.loadingState}>
+                  <div className="ap-spinner" style={styles.spinner} />
+                  Loading records from database…
+                </div>
+              ) : (
+                <div style={{ maxHeight: "500px", overflowY: "auto", overflowX: "auto" }}>
+                  <table style={styles.table}>
+                    <thead style={{ position: "sticky", top: 0, zIndex: 1, backgroundColor: "#FAFBFB" }}>
+                      <tr style={styles.tableHeadRow}>
+                        <th style={styles.th}>Actions</th>
+                        <th style={styles.th}>Status</th>
+                        <th style={styles.th}>Company name</th>
+                        <th style={styles.th}>GST no.</th>
+                        <th style={styles.th}>Contact person</th>
+                        <th style={styles.th}>Email</th>
+                        <th style={styles.th}>Contact number</th>
+                        {/* Dynamic Header based on activeTab */}
+                        <th style={styles.th}>{activeTab === "erp" ? "Trial Plan" : "Category"}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dataList.length === 0 ? (
+                        <tr>
+                          <td colSpan="8">
+                            <div style={styles.emptyState}>
+                              <IconInbox color="#9AA5AF" />
+                              <div style={styles.emptyTitle}>No matching records</div>
+                              <div style={styles.emptySubtitle}>Try changing your filter criteria or search query.</div>
+                            </div>
+                          </td>
+                        </tr>
+                      ) : (
+                        dataList.map((row) => {
+                          const rawStatus = (activeTab === "erp" ? row.TrialStatus : row.Status) || "";
+                          const normalizedStatus = rawStatus.trim().toLowerCase();
 
-              <div style={styles.filterDropdownWrap}>
-                <select
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
-                  className="ap-input"
-                  style={styles.selectInput}
-                >
-                  <option value="All">All Statuses</option>
-                  <option value="Pending">Pending Verification</option>
-                  <option value="Approved">Approved</option>
-                  <option value="Rejected">Rejected</option>
-                </select>
-              </div>
+                          const isPending =
+                            !rawStatus ||
+                            normalizedStatus === "pending" ||
+                            normalizedStatus === "pending verification" ||
+                            normalizedStatus === "active";
+
+                          const isApproved = normalizedStatus === "approved";
+                          const isRejected = normalizedStatus === "rejected";
+
+                          const displayStatus = isApproved
+                            ? "Approved"
+                            : isRejected
+                              ? "Rejected"
+                              : "Pending Verification";
+
+                          const badgeStyle = isApproved
+                            ? styles.badgeSuccess
+                            : isRejected
+                              ? styles.badgeDanger
+                              : styles.badgeWarning;
+
+                          const gst = row.GSTIN || row.GSTNo || row.GST || row.GstNo || "-";
+                          const contactPerson = activeTab === "erp" ? row.ContactPerson : row.RepresentativeName;
+                          const email = activeTab === "erp" ? row.Email : (row.CompanyEmail || row.RepresentativeEmail);
+                          const mobile = activeTab === "erp" ? row.MobileNo : (row.Mobile || row.RepresentativeMobile);
+
+                          const trialOrCategory = activeTab === "erp"
+                            ? (row.SubscriptionPlan || row.TrialType || row.Trial || "-")
+                            : (row.Category || "-");
+
+                          return (
+                            <tr key={row.Id} className="ap-row" style={styles.tr}>
+                              <td style={styles.td}>
+                                {isPending ? (
+                                  <div style={{ display: "flex", gap: "8px" }}>
+                                    <button
+                                      type="button"
+                                      disabled={actionLoading}
+                                      onClick={() => setApproveItem(row)}
+                                      className="ap-approve-btn"
+                                      style={styles.approveBtn}
+                                    >
+                                      <IconCheck />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={actionLoading}
+                                      onClick={() => setRejectItem(row)}
+                                      className="ap-reject-btn"
+                                      style={styles.rejectBtn}
+                                    >
+                                      <IconX />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span style={styles.processedLabel}>
+                                    {isApproved ? "Approved" : "Rejected"}
+                                  </span>
+                                )}
+                              </td>
+                              <td style={styles.td}>
+                                <span style={badgeStyle}>
+                                  <span style={styles.badgeDot} />
+                                  {displayStatus}
+                                </span>
+                              </td>
+                              <td style={styles.td}>
+                                <strong style={{ color: "#14181C" }}>{row.CompanyName}</strong>
+                              </td>
+                              <td style={styles.td}>
+                                <div style={styles.gstCell}>
+                                  <span style={{ fontFamily: "monospace", fontWeight: 600 }}>{gst}</span>
+                                  {gst !== "-" && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenGstPortal(row)}
+                                      className="ap-validate-btn"
+                                      style={styles.validateBtn}
+                                      title="Copy GSTIN and open IRIS MSME verification in a new tab"
+                                    >
+                                      <IconShieldCheck />
+                                      {copiedGstId === row.Id ? "Copied! Opening..." : "Verify on IRIS"}
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                              <td style={styles.td}>{contactPerson || "-"}</td>
+                              <td style={styles.td}>{email || "-"}</td>
+                              <td style={styles.td}>{mobile || "-"}</td>
+                              <td style={styles.td}>{trialOrCategory}</td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Pagination Controls ... */}
             </div>
           </div>
-
-          {/* Table Container with max height 500px and vertical scrollbar */}
-          <div style={styles.tableWrapper}>
-            {loading ? (
-              <div style={styles.loadingState}>
-                <div className="ap-spinner" style={styles.spinner} />
-                Loading records from database…
-              </div>
-            ) : (
-              <div style={{ maxHeight: "500px", overflowY: "auto", overflowX: "auto" }}>
-                <table style={styles.table}>
-                  <thead style={{ position: "sticky", top: 0, zIndex: 1, backgroundColor: "#FAFBFB" }}>
-                    <tr style={styles.tableHeadRow}>
-                      <th style={styles.th}>Actions</th>
-                      <th style={styles.th}>Status</th>
-                      <th style={styles.th}>Company name</th>
-                      <th style={styles.th}>GST no.</th>
-                      <th style={styles.th}>Contact person</th>
-                      <th style={styles.th}>Email</th>
-                      <th style={styles.th}>Contact number</th>
-                      {/* Dynamic Header based on activeTab */}
-                      <th style={styles.th}>{activeTab === "erp" ? "Trial Plan" : "Category"}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {dataList.length === 0 ? (
-                      <tr>
-                        <td colSpan="8">
-                          <div style={styles.emptyState}>
-                            <IconInbox color="#9AA5AF" />
-                            <div style={styles.emptyTitle}>No matching records</div>
-                            <div style={styles.emptySubtitle}>Try changing your filter criteria or search query.</div>
-                          </div>
-                        </td>
-                      </tr>
-                    ) : (
-                      dataList.map((row) => {
-                        const rawStatus = (activeTab === "erp" ? row.TrialStatus : row.Status) || "";
-                        const normalizedStatus = rawStatus.trim().toLowerCase();
-
-                        const isPending =
-                          !rawStatus ||
-                          normalizedStatus === "pending" ||
-                          normalizedStatus === "pending verification" ||
-                          normalizedStatus === "active";
-
-                        const isApproved = normalizedStatus === "approved";
-                        const isRejected = normalizedStatus === "rejected";
-
-                        const displayStatus = isApproved
-                          ? "Approved"
-                          : isRejected
-                            ? "Rejected"
-                            : "Pending Verification";
-
-                        const badgeStyle = isApproved
-                          ? styles.badgeSuccess
-                          : isRejected
-                            ? styles.badgeDanger
-                            : styles.badgeWarning;
-
-                        const gst = row.GSTIN || row.GSTNo || row.GST || row.GstNo || "-";
-                        const contactPerson = activeTab === "erp" ? row.ContactPerson : row.RepresentativeName;
-                        const email = activeTab === "erp" ? row.Email : (row.CompanyEmail || row.RepresentativeEmail);
-                        const mobile = activeTab === "erp" ? row.MobileNo : (row.Mobile || row.RepresentativeMobile);
-
-                        const trialOrCategory = activeTab === "erp"
-                          ? (row.SubscriptionPlan || row.TrialType || row.Trial || "-")
-                          : (row.Category || "-");
-
-                        return (
-                          <tr key={row.Id} className="ap-row" style={styles.tr}>
-                            <td style={styles.td}>
-                              {isPending ? (
-                                <div style={{ display: "flex", gap: "8px" }}>
-                                  <button
-                                    type="button"
-                                    disabled={actionLoading}
-                                    onClick={() => setApproveItem(row)}
-                                    className="ap-approve-btn"
-                                    style={styles.approveBtn}
-                                  >
-                                    <IconCheck />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={actionLoading}
-                                    onClick={() => setRejectItem(row)}
-                                    className="ap-reject-btn"
-                                    style={styles.rejectBtn}
-                                  >
-                                    <IconX />
-                                  </button>
-                                </div>
-                              ) : (
-                                <span style={styles.processedLabel}>
-                                  {isApproved ? "Approved" : "Rejected"}
-                                </span>
-                              )}
-                            </td>
-                            <td style={styles.td}>
-                              <span style={badgeStyle}>
-                                <span style={styles.badgeDot} />
-                                {displayStatus}
-                              </span>
-                            </td>
-                            <td style={styles.td}>
-                              <strong style={{ color: "#14181C" }}>{row.CompanyName}</strong>
-                            </td>
-                            <td style={styles.td}>
-                              <div style={styles.gstCell}>
-                                <span style={{ fontFamily: "monospace", fontWeight: 600 }}>{gst}</span>
-                                {gst !== "-" && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenGstPortal(row)}
-                                    className="ap-validate-btn"
-                                    style={styles.validateBtn}
-                                    title="Copy GSTIN and open IRIS MSME verification in a new tab"
-                                  >
-                                    <IconShieldCheck />
-                                    {copiedGstId === row.Id ? "Copied! Opening..." : "Verify on IRIS"}
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-                            <td style={styles.td}>{contactPerson || "-"}</td>
-                            <td style={styles.td}>{email || "-"}</td>
-                            <td style={styles.td}>{mobile || "-"}</td>
-                            <td style={styles.td}>{trialOrCategory}</td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {/* Pagination Controls ... */}
-          </div>
-        </div>
+        )}
 
         {/* Approve Confirmation Modal */}
         {approveItem && (
@@ -718,7 +788,7 @@ export default function AdminPanel() {
             </div>
           </div>
         )}
-      </div>
+      </AdminLayout>
     </>
   );
 }

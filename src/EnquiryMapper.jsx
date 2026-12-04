@@ -2,78 +2,84 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { useNavigate } from 'react-router-dom';
 import { getAuthHeaders, handleAuthError } from './AdminAuthGuard';
+import AdminLayout from './components/AdminLayout';
 
 const FONT = "'Inter', -apple-system, 'Segoe UI', sans-serif";
 
 const css = `
-.em-page{min-height:100vh;background:#eef1f0;font-family:${FONT};color:#1b2a28;padding-bottom:110px}
-.em-wrap{max-width:1440px;margin:0 auto;padding:0 24px}
-.em-top{background:#14524A;color:#fff}
-.em-top-in{max-width:1440px;margin:0 auto;padding:14px 24px;display:flex;justify-content:space-between;align-items:center}
-.em-brand{display:flex;align-items:center;gap:12px}
-.em-mark{width:36px;height:36px;border-radius:9px;background:rgba(255,255,255,.14);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px}
-.em-brand b{display:block;font-size:15px}
-.em-brand span{font-size:12px;color:rgba(255,255,255,.7)}
-.em-ghost{display:flex;align-items:center;gap:7px;background:transparent;color:#fff;border:1px solid rgba(255,255,255,.35);padding:8px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-family:inherit;transition:background .15s}
-.em-ghost:hover{background:rgba(255,255,255,.12)}
-.em-bar{background:#fff;border:1px solid #dde4e2;border-radius:16px;margin:12px 0 12px;padding:16px 24px;display:flex;flex-wrap:nowrap;gap:16px;align-items:center;justify-content:space-between;box-shadow:0 1px 2px rgba(20,82,74,.06)}
-.em-bar h2{margin:0 0 2px;font-size:19px;font-weight:700;letter-spacing:-.4px;color:#0f2f2b}
-.em-bar p{margin:0;font-size:13px;color:#5f716e}
-.em-seg{display:inline-flex;background:#eef1f0;padding:4px;border-radius:11px;flex-shrink:0}
-.em-seg button{border:0;background:transparent;padding:8px 14px;border-radius:8px;font:600 13px ${FONT};color:#5f716e;cursor:pointer;transition:all .15s}
-.em-seg button.on{background:#14524A;color:#fff;box-shadow:0 2px 6px rgba(20,82,74,.28)}
-.em-seg button:not(.on):hover{color:#14524A}
-.em-filter{display:flex;gap:8px;align-items:center;flex-shrink:0}
-.em-select,.em-cat-search{padding:9px 12px;border-radius:10px;border:1px solid #cbd6d3;font:13.5px ${FONT};background:#fff;color:#27403c}
-.em-select{min-width:180px}
-.em-cat-search{width:140px}
-.em-select:focus,.em-cat-search:focus,.em-seg button:focus-visible,.em-ghost:focus-visible,.em-send:focus-visible,.em-search-input:focus{outline:2px solid #1f9d8a;outline-offset:2px}
-.em-clear{background:#e6efed;border:0;padding:9px 12px;border-radius:9px;font:600 13px ${FONT};color:#14524A;cursor:pointer;white-space:nowrap}
-.em-clear:hover{background:#d6e5e2}
-.em-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
-@media(max-width:1100px){.em-grid{grid-template-columns:1fr}}
-.em-card{background:#fff;border:1px solid #dde4e2;border-radius:16px;overflow:hidden;box-shadow:0 1px 2px rgba(20,82,74,.06)}
-.em-card-h{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #e8eeec;gap:10px;flex-wrap:nowrap}
+.em-page{background:transparent;font-family:${FONT};color:#1b2a28;padding-bottom:24px}
+.em-wrap{max-width:100%;margin:0 auto;padding:0}
+.em-bar{background:#fff;border:1px solid #dde4e2;border-radius:14px;margin:0 0 18px;padding:16px 20px;display:flex;flex-wrap:wrap;gap:14px 18px;align-items:center;justify-content:space-between;box-shadow:0 2px 6px rgba(15,42,71,.04)}
+.em-bar-intro{min-width:220px;flex:1 1 240px}
+.em-bar h2{margin:0 0 3px;font-size:18px;font-weight:700;letter-spacing:-.3px;color:#0f2a47}
+.em-bar p{margin:0;font-size:13px;color:#5f716e;line-height:1.45}
+.em-seg{display:inline-flex;background:#eef2f4;padding:4px;border-radius:10px;flex-shrink:0;gap:4px}
+.em-seg button{border:0;background:transparent;padding:8px 14px;border-radius:7px;font:600 13px ${FONT};color:#52636a;cursor:pointer;transition:all .15s;white-space:nowrap}
+.em-seg button.on{background:#0e7c86;color:#fff;box-shadow:0 2px 6px rgba(14,124,134,.28)}
+.em-seg button:not(.on):hover{color:#0e7c86}
+.em-filter{display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:1 1 320px;justify-content:flex-end}
+.em-select,.em-cat-search{padding:9px 12px;border-radius:9px;border:1px solid #cbd6d3;font:13px ${FONT};background:#fff;color:#27403c;min-height:38px}
+.em-select{flex:1 1 170px;min-width:150px;max-width:240px}
+.em-cat-search{flex:1 1 130px;min-width:120px;max-width:180px}
+.em-select:focus,.em-cat-search:focus,.em-seg button:focus-visible,.em-send:focus-visible,.em-search-input:focus{outline:2px solid #0e7c86;outline-offset:2px}
+.em-clear{background:#e6f4f4;border:1px solid #bce1da;padding:8px 12px;border-radius:9px;font:600 12.5px ${FONT};color:#0e7c86;cursor:pointer;white-space:nowrap;min-height:38px}
+.em-clear:hover{background:#d4eceb}
+.em-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;align-items:start}
+@media(max-width:1240px){.em-grid{grid-template-columns:1fr}}
+.em-card{background:#fff;border:1px solid #dde4e2;border-radius:14px;overflow:hidden;box-shadow:0 2px 6px rgba(15,42,71,.04);display:flex;flex-direction:column}
+.em-card-h{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid #e8eeec;gap:10px;flex-wrap:wrap;background:#fafcfb}
 .em-card-h-left{display:flex;align-items:center;gap:8px;flex-shrink:0}
-.em-card-h h3{margin:0;font-size:16px;font-weight:700;color:#0f2f2b}
-.em-count{font-weight:600;font-size:12px;color:#6b7c79;background:#eef1f0;padding:3px 9px;border-radius:20px}
-.em-search-input{flex:1;min-width:0;width:100%;padding:6px 10px;border-radius:8px;border:1px solid #cbd6d3;font:13px ${FONT};background:#fff;color:#27403c}
-.em-sel{font-size:12px;font-weight:600;padding:4px 10px;border-radius:20px;background:#eef1f0;color:#6b7c79;white-space:nowrap;flex-shrink:0;transition:all .15s}
-.em-sel.has{background:#14524A;color:#fff}
-.em-scroll{max-height:500px;overflow:auto}
-.em-table{width:100%;border-collapse:separate;border-spacing:0;font-size:14px;text-align:left}
-.em-table th{position:sticky;top:0;z-index:2;background:#f5f8f7;color:#5f716e;font-weight:600;font-size:12.5px;padding:12px 16px;border-bottom:1px solid #dde4e2;white-space:nowrap}
-.em-table td{padding:13px 16px;border-bottom:1px solid #eef2f1;vertical-align:middle}
+.em-card-h h3{margin:0;font-size:15.5px;font-weight:700;color:#0f2a47}
+.em-count{font-weight:700;font-size:11.5px;color:#475569;background:#e8eef1;padding:3px 9px;border-radius:999px}
+.em-search-input{flex:1 1 170px;min-width:150px;padding:8px 11px;border-radius:8px;border:1px solid #cbd6d3;font:13px ${FONT};background:#fff;color:#27403c}
+.em-sel{font-size:11.5px;font-weight:700;padding:4px 10px;border-radius:999px;background:#eef2f4;color:#52636a;white-space:nowrap;flex-shrink:0;transition:all .15s}
+.em-sel.has{background:#0e7c86;color:#fff}
+.em-scroll{max-height:460px;overflow:auto;-webkit-overflow-scrolling:touch}
+.em-table{width:100%;border-collapse:separate;border-spacing:0;font-size:13.5px;text-align:left;min-width:500px}
+.em-table.is-vendors{min-width:380px}
+.em-table th{position:sticky;top:0;z-index:2;background:#f5f8f7;color:#475569;font-weight:700;font-size:12px;padding:11px 14px;border-bottom:1px solid #dde4e2;white-space:nowrap}
+.em-table td{padding:12px 14px;border-bottom:1px solid #eef2f1;vertical-align:middle}
 .em-table tbody tr{cursor:pointer;transition:background .12s}
-.em-table tbody tr:hover{background:#f4f9f8}
-.em-table tbody tr.on{background:#e8f4f1}
-.em-table tbody tr.on td:first-child{box-shadow:inset 3px 0 0 #14524A}
+.em-table tbody tr:hover{background:#f2f9f9}
+.em-table tbody tr.on{background:#e6f4f4}
+.em-table tbody tr.on td:first-child{box-shadow:inset 3px 0 0 #0e7c86}
 .em-table tbody tr:last-child td{border-bottom:0}
-.em-chk{width:17px;height:17px;accent-color:#14524A;cursor:pointer}
-.em-code{font-weight:700;color:#14524A;white-space:nowrap}
-.em-tag{display:inline-block;background:#e9f0ee;color:#3d5753;padding:3px 10px;border-radius:6px;font-size:12.5px;font-weight:500}
+.em-chk{width:17px;height:17px;accent-color:#0e7c86;cursor:pointer}
+.em-code{font-weight:700;color:#0e7c86;white-space:nowrap}
+.em-tag{display:inline-block;background:#e8f3f3;color:#14524a;padding:3px 9px;border-radius:6px;font-size:12px;font-weight:600;margin-top:2px}
 .em-price{font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
-.em-mail{color:#0b7a8c;font-size:13.5px;word-break:break-all}
-.em-mail.none{color:#a2b0ad;font-style:italic}
-.em-empty{text-align:center;color:#8a9a97;padding:56px 16px!important}
-.em-dock{position:fixed;left:0;right:0;bottom:0;z-index:50;background:rgba(255,255,255,.94);backdrop-filter:blur(8px);border-top:1px solid #dde4e2;box-shadow:0 -6px 20px rgba(20,82,74,.08)}
-.em-dock-in{max-width:1440px;margin:0 auto;padding:14px 24px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
-.em-sum{font-size:14px;color:#4a5f5b}
-.em-sum b{color:#14524A}
-.em-send{padding:13px 30px;font:600 15px ${FONT};background:#14524A;color:#fff;border:0;border-radius:11px;cursor:pointer;box-shadow:0 4px 12px rgba(20,82,74,.3);transition:transform .15s,background .15s}
-.em-send:hover:not(:disabled){background:#0f433c;transform:translateY(-1px)}
-.em-send:disabled{background:#b9c7c4;box-shadow:none;cursor:not-allowed}
-.em-toast{position:fixed;top:24px;right:24px;z-index:9999;padding:14px 20px;border-radius:12px;font-weight:600;font-size:14px;border:1px solid;box-shadow:0 12px 24px -6px rgba(0,0,0,.15);display:flex;align-items:center;gap:10px;max-width:420px}
+.em-mail{color:#0b7a8c;font-size:13px;word-break:break-word}
+.em-mail.none{color:#94a3b8;font-style:italic}
+.em-empty{text-align:center;color:#64748b;padding:48px 16px!important;font-size:13.5px}
+.em-dock{position:sticky;bottom:14px;z-index:25;margin-top:18px;background:rgba(255,255,255,.96);backdrop-filter:blur(10px);border:1px solid #d5e0df;border-radius:14px;box-shadow:0 10px 28px -6px rgba(15,42,71,.14)}
+.em-dock-in{padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
+.em-sum{font-size:14px;color:#334155}
+.em-sum b{color:#0e7c86}
+.em-send{padding:11px 24px;font:600 14px ${FONT};background:linear-gradient(135deg,#0e7c86 0%,#14524a 100%);color:#fff;border:0;border-radius:10px;cursor:pointer;box-shadow:0 4px 12px rgba(14,124,134,.28);transition:transform .15s,opacity .15s;white-space:nowrap}
+.em-send:hover:not(:disabled){opacity:.94;transform:translateY(-1px)}
+.em-send:disabled{background:#cbd5e1;color:#64748b;box-shadow:none;cursor:not-allowed}
+.em-toast{position:fixed;top:76px;right:20px;z-index:9999;padding:13px 18px;border-radius:12px;font-weight:600;font-size:13.5px;border:1px solid;box-shadow:0 12px 24px -6px rgba(0,0,0,.15);display:flex;align-items:center;gap:10px;max-width:420px}
 .em-toast.success{background:#e3f6ee;color:#0b5a3e;border-color:#79d0aa}
 .em-toast.error{background:#fdeaea;color:#8f1d1d;border-color:#f0a0a0}
 .em-toast.info{background:#e4f2f8;color:#0a5670;border-color:#8cc9de}
-`;
 
-const IconAdmin = (props) => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" {...props}>
-    <path d="M6 2H3.5A1.5 1.5 0 0 0 2 3.5v9A1.5 1.5 0 0 0 3.5 14H6M10.5 11.5L14 8L10.5 4.5M14 8H6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
+@media(max-width:768px){
+  .em-bar{padding:14px;gap:12px}
+  .em-bar-intro{min-width:100%}
+  .em-seg{width:100%;display:grid;grid-template-columns:1fr 1fr}
+  .em-seg button{width:100%;text-align:center;padding:9px 10px;font-size:12.5px}
+  .em-filter{width:100%;flex:1 1 100%;justify-content:stretch}
+  .em-cat-search,.em-select{max-width:none;width:100%;flex:1 1 100%}
+  .em-clear{width:100%}
+  .em-card-h{padding:12px 14px}
+  .em-search-input{order:3;flex:1 1 100%;width:100%}
+  .em-scroll{max-height:380px}
+  .em-dock{bottom:8px}
+  .em-dock-in{padding:12px 14px;flex-direction:column;align-items:stretch;text-align:center}
+  .em-send{width:100%;padding:12px 16px}
+  .em-toast{left:14px;right:14px;top:72px;max-width:none}
+}
+`;
 
 export default function EnquiryMapper() {
     const [mode, setMode] = useState('vendor-buying');
@@ -182,23 +188,13 @@ export default function EnquiryMapper() {
     const toastIcon = toast.type === 'error' ? '⚠️' : toast.type === 'info' ? 'ℹ️' : '✅';
 
     return (
+        <AdminLayout
+            title="Buyer Seller Email Mapper"
+            subtitle="Send buying or selling enquiries to vendors that match the category"
+            activeKey="buyer-seller-email"
+        >
         <div className="em-page">
             <style>{css}</style>
-
-            <header className="em-top">
-                <div className="em-top-in">
-                    <div className="em-brand">
-                        <div className="em-mark">A</div>
-                        <div>
-                            <b>Synergy 5M</b>
-                            <span>Vendor Email Dispatch Center</span>
-                        </div>
-                    </div>
-                    <button type="button" className="em-ghost" onClick={() => navigate('/admin')}>
-                        <IconAdmin /> Admin Panel
-                    </button>
-                </div>
-            </header>
 
             {toast.show && (
                 <div className={`em-toast ${toast.type}`} role="status">
@@ -208,7 +204,7 @@ export default function EnquiryMapper() {
 
             <div className="em-wrap">
                 <section className="em-bar">
-                    <div>
+                    <div className="em-bar-intro">
                         <h2>Buyer Seller Connect</h2>
                         <p>Send buying or selling enquiries to vendors that match the category.</p>
                     </div>
@@ -270,7 +266,7 @@ export default function EnquiryMapper() {
                             </span>
                         </div>
                         <div className="em-scroll">
-                            <table className="em-table">
+                            <table className="em-table is-vendors">
                                 <thead>
                                     <tr>
                                         <th style={{ width: 44 }}>
@@ -341,7 +337,7 @@ export default function EnquiryMapper() {
                             </span>
                         </div>
                         <div className="em-scroll">
-                            <table className="em-table">
+                            <table className="em-table is-vendors">
                                 <thead>
                                     <tr>
                                         <th style={{ width: 44 }}>
@@ -404,5 +400,6 @@ export default function EnquiryMapper() {
                 </div>
             </div>
         </div>
+        </AdminLayout>
     );
 }

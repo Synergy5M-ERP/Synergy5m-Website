@@ -2,8 +2,9 @@ import React, { useEffect, useState, useCallback } from 'react';
 import axios from 'axios';
 import Swal from 'sweetalert2';
 import './AdminDemo.css';
-import { Link, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { getAuthHeaders, handleAuthError } from './AdminAuthGuard';
+import AdminLayout from './components/AdminLayout';
 
 const DemoPanel = () => {
     const [requests, setRequests] = useState([]);
@@ -11,11 +12,6 @@ const DemoPanel = () => {
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [loading, setLoading] = useState(true);
 
-    const IconLogout = (props) => (
-      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" {...props}>
-        <path d="M6 2H3.5A1.5 1.5 0 0 0 2 3.5v9A1.5 1.5 0 0 0 3.5 14H6M10.5 11.5L14 8L10.5 4.5M14 8H6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    );
 
     const navigate = useNavigate();
 
@@ -34,9 +30,9 @@ const DemoPanel = () => {
     const [ccEmails, setCcEmails] = useState(['sales@synergy5m.com', 'accounts@synergy5m.com']);
 
     const availableCcOptions = [
-        'sales@synergy5m.com', 
-        'accounts@synergy5m.com', 
-        'management@synergy5m.com', 
+        'sales@synergy5m.com',
+        'accounts@synergy5m.com',
+        'management@synergy5m.com',
         'support@synergy5m.com'
     ];
 
@@ -105,7 +101,7 @@ const DemoPanel = () => {
                 },
                 { headers: getAuthHeaders() }
             );
-            
+
             setIsModalOpen(false);
             Swal.fire({
                 icon: 'success',
@@ -194,43 +190,20 @@ const DemoPanel = () => {
     };
 
     return (
-        <div className="admin-wrapper" style={styles.dashboardContainer}>
-            <div style={styles.topBar}>
-                <div style={styles.topBarLeft}>
-                    <div style={styles.brandMarkSmall}>A</div>
-                    <div>
-                        <div style={styles.topBarTitle}>
-                            {/* Fixed: Capitalized Link component */}
-                            <Link to="/demo-req" style={{ color: '#fff', textDecoration: 'none' }}>Synergy 5M</Link>
-                        </div>
-                        <div style={styles.topBarSubtitle}>Demo Admin Panel</div>
-                    </div>
-                </div>
-                <button 
-              type="button"
-              onClick={() => navigate('/')} 
-              style={styles.logoutBtn}
-            >
-              Website
-            </button>
-                <button 
-                    type="button"
-                    onClick={() => navigate('/admin')} 
-                    style={styles.logoutBtn}
-                >
-                    <IconLogout /> Back to Admin Panel
-                </button>
-            </div>
-
-            <div style={styles.pageBody}>
+        <AdminLayout
+            title="ERP Tracker (Demo Requests)"
+            subtitle="Track, filter, approve, and send meeting feedback for SYN ERP 10 demos"
+            activeKey="erp-tracker"
+        >
+            <div>
                 <div className="table-card">
                     {/* Top Filter & Pagination Control Toolbar */}
                     <div className="table-toolbar">
                         <div className="filter-group">
                             <label>Filter Status:</label>
-                            <select 
-                                value={statusFilter} 
-                                onChange={(e) => setStatusFilter(e.target.value)} 
+                            <select
+                                value={statusFilter}
+                                onChange={(e) => setStatusFilter(e.target.value)}
                                 className="toolbar-select"
                             >
                                 <option value="All">All Statuses</option>
@@ -242,9 +215,9 @@ const DemoPanel = () => {
 
                         <div className="filter-group">
                             <label>Rows per page:</label>
-                            <select 
-                                value={limit} 
-                                onChange={(e) => setLimit(Number(e.target.value))} 
+                            <select
+                                value={limit}
+                                onChange={(e) => setLimit(Number(e.target.value))}
                                 className="toolbar-select"
                             >
                                 <option value={5}>5</option>
@@ -302,14 +275,14 @@ const DemoPanel = () => {
                                                         </span>
                                                     </td>
                                                     <td className="actions-cell">
-                                                        <button 
-                                                            className="btn-action btn-approve" 
+                                                        <button
+                                                            className="btn-action btn-approve"
                                                             onClick={() => handleOpenApproveModal(item)}
                                                         >
                                                             {item.DemoStatus === 'Submitted' ? 'Reschedule / Sent' : 'Approve'}
                                                         </button>
-                                                        <button 
-                                                            className="btn-action btn-feedback" 
+                                                        <button
+                                                            className="btn-action btn-feedback"
                                                             onClick={() => handleFeedbackAction(item)}
                                                         >
                                                             {item.DemoStatus === 'Done' ? 'Demo Given' : 'Feedback'}
@@ -328,16 +301,16 @@ const DemoPanel = () => {
                                     Showing page <strong>{page}</strong> of <strong>{totalPages || 1}</strong> ({totalRecords} total records)
                                 </span>
                                 <div className="pagination-buttons">
-                                    <button 
-                                        className="pagination-btn" 
-                                        onClick={() => handlePageChange(page - 1)} 
+                                    <button
+                                        className="pagination-btn"
+                                        onClick={() => handlePageChange(page - 1)}
                                         disabled={page === 1 || loading}
                                     >
                                         ◀ Previous
                                     </button>
-                                    <button 
-                                        className="pagination-btn" 
-                                        onClick={() => handlePageChange(page + 1)} 
+                                    <button
+                                        className="pagination-btn"
+                                        onClick={() => handlePageChange(page + 1)}
                                         disabled={page >= totalPages || loading}
                                     >
                                         Next ▶
@@ -358,7 +331,7 @@ const DemoPanel = () => {
                             <button className="close-btn" onClick={() => setIsModalOpen(false)}>&times;</button>
                         </div>
                         <p className="modal-subtitle">Configuring meeting dispatch for <strong>{selectedRequest?.fullName}</strong></p>
-                        
+
                         <form onSubmit={handleApproveSubmit} className="modal-form">
                             <div className="form-row">
                                 <div className="form-group">
@@ -399,28 +372,10 @@ const DemoPanel = () => {
                     </div>
                 </div>
             )}
-        </div>
+        </AdminLayout>
     );
 };
 
 export default DemoPanel;
 
-const FONT = "'Inter', -apple-system, 'Segoe UI', sans-serif";
-const styles = {
-    dashboardContainer: { minHeight: "100vh", backgroundColor: "#F2F4F5", fontFamily: FONT },
-    topBar: { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "14px 28px", background: "#14524A", color: "#fff" },
-    topBarLeft: { display: "flex", alignItems: "center", gap: "12px" },
-    brandMarkSmall: { width: "34px", height: "34px", borderRadius: "8px", background: "rgba(255,255,255,0.14)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700, fontSize: "13px" },
-    topBarTitle: { fontSize: "15px", fontWeight: 700 },
-    topBarSubtitle: { fontSize: "12px", color: "rgba(255,255,255,0.7)" },
-    logoutBtn: { display: "flex", alignItems: "center", gap: "7px", background: "transparent", color: "#fff", border: "1px solid rgba(255,255,255,0.35)", padding: "8px 14px", borderRadius: "7px", cursor: "pointer", fontSize: "13px" },
-    pageBody: { padding: "28px", maxWidth: "1280px", margin: "0 auto" },
-    label: { display: "block", fontSize: "13px", fontWeight: 600, color: "#3C4550", marginBottom: "7px" },
-    input: { width: "100%", padding: "10px 12px", borderRadius: "8px", border: "1px solid #D8DCE0", fontSize: "14px", fontFamily: FONT, background: "#FFFFFF" },
-    textarea: { width: "100%", padding: "10px 12px", borderRadius: "8px", border: "1px solid #D8DCE0", fontSize: "14px", fontFamily: FONT, resize: "vertical", background: "#FFFFFF" },
-    primaryBtn: { padding: "12px", background: "#14524A", color: "#fff", border: "none", borderRadius: "8px", cursor: "pointer", fontWeight: 600, fontSize: "14.5px", fontFamily: FONT },
-    emailDispatchGrid: { display: "grid", gridTemplateColumns: "1fr 1.4fr", gap: "20px" },
-    emailLeftCard: { background: "#fff", borderRadius: "12px", border: "1px solid #E4E7E9", overflow: "hidden", height: "fit-content" },
-    emailRightCard: { background: "#fff", borderRadius: "12px", border: "1px solid #E4E7E9", overflow: "hidden", height: "fit-content" },
-    tokenBtn: { background: "#F2F4F5", border: "1px solid #D8DCE0", color: "#3C4550", padding: "4px 9px", borderRadius: "5px", fontSize: "11.5px", cursor: "pointer", fontWeight: 500 }
-};
+

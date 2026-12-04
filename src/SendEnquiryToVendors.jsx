@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import axios from 'axios';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getAuthHeaders, handleAuthError } from './AdminAuthGuard';
+import AdminLayout from './components/AdminLayout';
 
 const FONT = "'Inter', -apple-system, 'Segoe UI', sans-serif";
 
@@ -328,23 +329,23 @@ export default function SendEnquiryToVendors() {
     const toastIcon = toast.type === 'error' ? '⚠️' : toast.type === 'info' ? 'ℹ️' : '✅';
 
     return (
-        <div className="sev-page">
+        <AdminLayout
+            title="Dispatch Enquiry to Category Vendors"
+            subtitle="Collective Procurement • Vendor RFQ Dispatch"
+            activeKey="collective-dashboard"
+            headerActions={
+                <button
+                    type="button"
+                    className="sev-ghost"
+                    style={{ background: '#0e7c86', borderColor: '#0e7c86', color: '#fff' }}
+                    onClick={() => navigate(id ? `/admin/opportunity/${id}` : '/admin/opportunities')}
+                >
+                    ← Back to Opportunity
+                </button>
+            }
+        >
+        <div className="sev-page" style={{ minHeight: 'auto', background: 'transparent' }}>
             <style>{css}</style>
-
-            <header className="sev-top">
-                <div className="sev-top-in">
-                    <div className="sev-brand">
-                        <div className="sev-mark">A</div>
-                        <div>
-                            <b>Synergy 5M</b>
-                            <span>Collective Procurement • Vendor RFQ Dispatch</span>
-                        </div>
-                    </div>
-                    <button type="button" className="sev-ghost" onClick={() => navigate(id ? `/admin/opportunity/${id}` : '/admin/opportunities')}>
-                        ← Back to Opportunity
-                    </button>
-                </div>
-            </header>
 
             {toast.show && (
                 <div className={`sev-toast ${toast.type}`} role="status">
@@ -606,5 +607,6 @@ export default function SendEnquiryToVendors() {
                 </div>
             )}
         </div>
+        </AdminLayout>
     );
 }

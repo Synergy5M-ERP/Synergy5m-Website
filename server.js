@@ -1788,6 +1788,409 @@ app.get("/api/admin/enquiries", verifyAdminToken, async (req, res) => {
   }
 });
 
+// 2b. Unified Admin Dashboard Analytics & Chart Data
+app.get("/api/admin/dashboard-stats", verifyAdminToken, async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const safeQuery = async (sqlText) => {
+      if (!pool) return [];
+      try {
+        const result = await pool.request().query(sqlText);
+        return result.recordset || [];
+      } catch (e) {
+        console.warn("Dashboard stats subquery warning:", e.message);
+        return [];
+      }
+    };
+
+    const [
+      trialRows,
+      businessRows,
+      demoRows,
+      subscriptionRows,
+      collectiveRows,
+      vendorRows,
+      emailRows,
+      monthlyRows,
+    ] = await Promise.all([
+      safeQuery(`
+        IF OBJECT_ID('dbo.TrialRequests', 'U') IS NOT NULL
+          SELECT
+            COUNT(*) AS Total,
+            SUM(CASE WHEN TrialStatus = 'Approved' THEN 1 ELSE 0 END) AS Approved,
+            SUM(CASE WHEN TrialStatus = 'Rejected' THEN 1 ELSE 0 END) AS Rejected,
+            SUM(CASE WHEN TrialStatus IS NULL OR TrialStatus = '' OR TrialStatus IN ('Pending', 'Pending Verification', 'Active') THEN 1 ELSE 0 END) AS Pending
+          FROM [dbo].[TrialRequests]
+      `),
+      safeQuery(`
+        IF OBJECT_ID('dbo.BusinessEnquiries', 'U') IS NOT NULL
+          SELECT
+            COUNT(*) AS Total,
+            SUM(CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(Category,'')))) = 'buyer' THEN 1 ELSE 0 END) AS Buyers,
+            SUM(CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(Category,'')))) = 'seller' THEN 1 ELSE 0 END) AS Sellers,
+            SUM(CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(Category,'')))) = 'both' THEN 1 ELSE 0 END) AS BothRoles,
+            SUM(CASE WHEN Status = 'Approved' THEN 1 ELSE 0 END) AS Approved,
+            SUM(CASE WHEN Status = 'Rejected' THEN 1 ELSE 0 END) AS Rejected,
+            SUM(CASE WHEN Status IS NULL OR Status = '' OR Status IN ('Pending', 'Pending Verification', 'Active') THEN 1 ELSE 0 END) AS Pending
+          FROM [dbo].[BusinessEnquiries]
+      `),
+      safeQuery(`
+        IF OBJECT_ID('dbo.DemoRequests', 'U') IS NOT NULL
+          SELECT
+            COUNT(*) AS Total,
+            SUM(CASE WHEN DemoStatus IN ('Approved', 'Completed', 'Scheduled') THEN 1 ELSE 0 END) AS Approved,
+            SUM(CASE WHEN DemoStatus = 'Rejected' THEN 1 ELSE 0 END) AS Rejected,
+            SUM(CASE WHEN DemoStatus IS NULL OR DemoStatus = '' OR DemoStatus = 'Pending' THEN 1 ELSE 0 END) AS Pending
+          FROM [dbo].[DemoRequests]
+      `),
+      safeQuery(`
+        IF OBJECT_ID('dbo.SubscriptionInquiries', 'U') IS NOT NULL
+          SELECT SelectedPlan, COUNT(*) AS Cnt
+          FROM [dbo].[SubscriptionInquiries]
+          GROUP BY SelectedPlan
+      `),
+      safeQuery(`
+        SELECT
+          CASE WHEN OBJECT_ID('dbo.CollectiveProducts', 'U') IS NOT NULL THEN (SELECT COUNT(*) FROM [dbo].[CollectiveProducts]) ELSE 0 END AS Products,
+          CASE WHEN OBJECT_ID('dbo.CollectiveEnquiries', 'U') IS NOT NULL THEN (SELECT COUNT(*) FROM [dbo].[CollectiveEnquiries]) ELSE 0 END AS Enquiries,
+          CASE WHEN OBJECT_ID('dbo.SupplyOfffertbl', 'U') IS NOT NULL THEN (SELECT COUNT(*) FROM [dbo].[SupplyOfffertbl]) ELSE 0 END AS Offers,
+          CASE WHEN OBJECT_ID('dbo.BuyerAllocations', 'U') IS NOT NULL THEN (SELECT COUNT(*) FROM [dbo].[BuyerAllocations]) ELSE 0 END AS Allocations
+      `),
+      safeQuery(`
+        IF OBJECT_ID('dbo.Potential_Vendor', 'U') IS NOT NULL
+          SELECT COUNT(*) AS TotalVendors FROM [dbo].[Potential_Vendor]
+      `),
+      safeQuery(`
+        IF OBJECT_ID('dbo.Email_Dispatch_Logs', 'U') IS NOT NULL
+          SELECT
+            COUNT(*) AS Batches,
+            ISNULL(SUM(Total_Sent), 0) AS TotalSent,
+            ISNULL(SUM(Total_Failed), 0) AS TotalFailed
+          FROM [dbo].[Email_Dispatch_Logs]
+      `),
+      safeQuery(`
+        SELECT SourceKey, MonthKey, COUNT(*) AS Cnt
+        FROM (
+          SELECT 'erp' AS SourceKey, CONVERT(VARCHAR(7), CreatedAt, 120) AS MonthKey
+          FROM [dbo].[TrialRequests]
+          WHERE OBJECT_ID('dbo.TrialRequests', 'U') IS NOT NULL AND CreatedAt >= DATEADD(month, -5, DATEFROMPARTS(YEAR(GETDATE()), MONTH(GETDATE()), 1))
+          UNION ALL
+          SELECT 'business' AS SourceKey, CONVERT(VARCHAR(7), CreatedAt, 120) AS MonthKey
+          FROM [dbo].[BusinessEnquiries]
+          WHERE OBJECT_ID('dbo.BusinessEnquiries', 'U') IS NOT NULL AND CreatedAt >= DATEADD(month, -5, DATEFROMPARTS(YEAR(GETDATE()), MONTH(GETDATE()), 1))
+          UNION ALL
+          SELECT 'demo' AS SourceKey, CONVERT(VARCHAR(7), CreatedAt, 120) AS MonthKey
+          FROM [dbo].[DemoRequests]
+          WHERE OBJECT_ID('dbo.DemoRequests', 'U') IS NOT NULL AND CreatedAt >= DATEADD(month, -5, DATEFROMPARTS(YEAR(GETDATE()), MONTH(GETDATE()), 1))
+          UNION ALL
+          SELECT 'collective' AS SourceKey, CONVERT(VARCHAR(7), CreatedAt, 120) AS MonthKey
+          FROM [dbo].[CollectiveEnquiries]
+          WHERE OBJECT_ID('dbo.CollectiveEnquiries', 'U') IS NOT NULL AND CreatedAt >= DATEADD(month, -5, DATEFROMPARTS(YEAR(GETDATE()), MONTH(GETDATE()), 1))
+        ) combined
+        WHERE MonthKey IS NOT NULL
+        GROUP BY SourceKey, MonthKey
+      `),
+    ]);
+
+    const t = trialRows[0] || {};
+    const b = businessRows[0] || {};
+    const d = demoRows[0] || {};
+    const c = collectiveRows[0] || {};
+    const v = vendorRows[0] || {};
+    const em = emailRows[0] || {};
+
+    const subscriptionPlans = subscriptionRows.map((row) => ({
+      plan: row.SelectedPlan || "Other",
+      count: Number(row.Cnt) || 0,
+    }));
+    const subscriptionTotal = subscriptionPlans.reduce((sum, p) => sum + p.count, 0);
+
+    // Build chronological 6-month sequence
+    const months = [];
+    const now = new Date();
+    for (let i = 5; i >= 0; i--) {
+      const dt = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const monthKey = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}`;
+      const label = dt.toLocaleDateString("en-US", { month: "short", year: "2-digit" });
+      months.push({
+        monthKey,
+        label,
+        erp: 0,
+        business: 0,
+        demo: 0,
+        collective: 0,
+      });
+    }
+    const monthMap = new Map(months.map((m) => [m.monthKey, m]));
+    for (const row of monthlyRows) {
+      const bucket = monthMap.get(row.MonthKey);
+      if (bucket && Object.prototype.hasOwnProperty.call(bucket, row.SourceKey)) {
+        bucket[row.SourceKey] = Number(row.Cnt) || 0;
+      }
+    }
+
+    return res.json({
+      success: true,
+      stats: {
+        erpTrials: {
+          total: Number(t.Total) || 0,
+          approved: Number(t.Approved) || 0,
+          rejected: Number(t.Rejected) || 0,
+          pending: Number(t.Pending) || 0,
+        },
+        businessEnquiries: {
+          total: Number(b.Total) || 0,
+          buyers: Number(b.Buyers) || 0,
+          sellers: Number(b.Sellers) || 0,
+          both: Number(b.BothRoles) || 0,
+          approved: Number(b.Approved) || 0,
+          rejected: Number(b.Rejected) || 0,
+          pending: Number(b.Pending) || 0,
+        },
+        demoRequests: {
+          total: Number(d.Total) || 0,
+          approved: Number(d.Approved) || 0,
+          rejected: Number(d.Rejected) || 0,
+          pending: Number(d.Pending) || 0,
+        },
+        subscriptionInquiries: {
+          total: subscriptionTotal,
+          byPlan: subscriptionPlans,
+        },
+        collective: {
+          products: Number(c.Products) || 0,
+          enquiries: Number(c.Enquiries) || 0,
+          offers: Number(c.Offers) || 0,
+          allocations: Number(c.Allocations) || 0,
+        },
+        outreach: {
+          vendors: Number(v.TotalVendors) || 0,
+          emailBatches: Number(em.Batches) || 0,
+          emailsSent: Number(em.TotalSent) || 0,
+          emailsFailed: Number(em.TotalFailed) || 0,
+        },
+        monthlyTrend: months,
+      },
+    });
+  } catch (err) {
+    console.error("Dashboard stats error:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load dashboard analytics." });
+  }
+});
+
+// 2c. Admin Subscription Inquiries List & Delete Endpoints
+app.get("/api/admin/subscription-inquiries", verifyAdminToken, async (req, res) => {
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
+  const search = String(req.query.search || "").trim();
+  const planFilter = String(req.query.plan || "").trim();
+  const offset = (page - 1) * limit;
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) {
+      return res.json({
+        success: true,
+        data: [],
+        pagination: { totalRecords: 0, totalPages: 1, currentPage: page, limit },
+      });
+    }
+
+    const request = pool.request();
+    request.input("Offset", sql.Int, offset);
+    request.input("Limit", sql.Int, limit);
+
+    const whereClauses = ["1=1"];
+    if (search) {
+      request.input("SearchTerm", sql.NVarChar(255), `%${search}%`);
+      whereClauses.push(
+        "(ReferenceId LIKE @SearchTerm OR CompanyName LIKE @SearchTerm OR FullName LIKE @SearchTerm OR BusinessEmail LIKE @SearchTerm OR OfficialMobile LIKE @SearchTerm)"
+      );
+    }
+    if (planFilter && planFilter !== "All") {
+      request.input("PlanFilter", sql.NVarChar(150), planFilter);
+      whereClauses.push("SelectedPlan = @PlanFilter");
+    }
+
+    const result = await request.query(`
+      IF OBJECT_ID('dbo.SubscriptionInquiries', 'U') IS NULL
+      BEGIN
+        SELECT CAST(NULL AS INT) AS Id WHERE 1 = 0;
+      END
+      ELSE
+      BEGIN
+        SELECT
+          Id, ReferenceId, FullName, BusinessEmail, CompanyName,
+          OfficialMobile, SelectedPlan, CustomisationLevel,
+          UserCount, Requirement, CreatedAt,
+          COUNT(*) OVER() AS TotalCount
+        FROM [dbo].[SubscriptionInquiries]
+        WHERE ${whereClauses.join(" AND ")}
+        ORDER BY Id DESC
+        OFFSET @Offset ROWS
+        FETCH NEXT @Limit ROWS ONLY;
+      END
+    `);
+
+    const rows = result.recordset || [];
+    const totalRecords = rows.length > 0 ? Number(rows[0].TotalCount) || 0 : 0;
+    const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
+
+    return res.json({
+      success: true,
+      data: rows,
+      pagination: { totalRecords, totalPages, currentPage: page, limit },
+    });
+  } catch (err) {
+    console.error("Error fetching SubscriptionInquiries:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load subscription inquiries." });
+  }
+});
+
+app.delete("/api/admin/subscription-inquiries/:id", verifyAdminToken, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id || isNaN(id) || id <= 0) {
+    return res.status(400).json({ success: false, message: "Valid subscription inquiry ID is required." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) {
+      return res.status(503).json({ success: false, message: "Database connection unavailable." });
+    }
+
+    const result = await pool
+      .request()
+      .input("Id", sql.Int, id)
+      .query(`
+        IF OBJECT_ID('dbo.SubscriptionInquiries', 'U') IS NULL
+          SELECT 0 AS Affected
+        ELSE
+        BEGIN
+          DELETE FROM [dbo].[SubscriptionInquiries] WHERE Id = @Id;
+          SELECT @@ROWCOUNT AS Affected;
+        END
+      `);
+
+    const affected = result.recordset?.[0]?.Affected || 0;
+    if (!affected) {
+      return res.status(404).json({ success: false, message: "Subscription inquiry not found." });
+    }
+
+    return res.json({ success: true, message: "Subscription inquiry deleted successfully." });
+  } catch (err) {
+    console.error("Error deleting SubscriptionInquiry:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to delete subscription inquiry." });
+  }
+});
+
+app.post("/api/admin/subscription-inquiries/:id/reply", verifyAdminToken, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id || isNaN(id) || id <= 0) {
+    return res.status(400).json({ success: false, message: "Valid subscription inquiry ID is required." });
+  }
+
+  const { subject, message, toEmail, fullName, companyName, selectedPlan, referenceId } = req.body || {};
+  const cleanSubject = String(subject || "").trim();
+  const cleanMessage = String(message || "").trim();
+
+  if (!cleanSubject || !cleanMessage) {
+    return res.status(400).json({ success: false, message: "Email subject and message body are required." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    let record = null;
+
+    if (pool) {
+      const dbRes = await pool
+        .request()
+        .input("Id", sql.Int, id)
+        .query(`
+          IF OBJECT_ID('dbo.SubscriptionInquiries', 'U') IS NOT NULL
+            SELECT TOP 1 Id, ReferenceId, FullName, BusinessEmail, CompanyName, SelectedPlan
+            FROM [dbo].[SubscriptionInquiries]
+            WHERE Id = @Id
+        `);
+      record = dbRes.recordset?.[0] || null;
+    }
+
+    const recipientEmail = String(record?.BusinessEmail || toEmail || "").trim().toLowerCase();
+    if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+      return res.status(400).json({ success: false, message: "Valid customer email address not found for this inquiry." });
+    }
+
+    const clientName = record?.FullName || fullName || "Valued Partner";
+    const clientCompany = record?.CompanyName || companyName || "Your Organisation";
+    const planTitle = record?.SelectedPlan || selectedPlan || "SYN ERP 10";
+    const refCode = record?.ReferenceId || referenceId || `SUB-${id}`;
+    const safeParagraphs = escapeHtml(cleanMessage).replace(/\r?\n/g, "<br/>");
+
+    const replyHtml = `
+      <!DOCTYPE html>
+      <html>
+      <body style="margin: 0; padding: 0; background-color: #f8fafc; font-family: 'Segoe UI', Arial, sans-serif; color: #1e293b;">
+        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #f8fafc; padding: 24px 12px;">
+          <tr>
+            <td align="center">
+              <table width="620" border="0" cellspacing="0" cellpadding="0" style="max-width: 620px; width: 100%; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+                <tr>
+                  <td style="background: linear-gradient(135deg, #0f2a47 0%, #14524a 100%); padding: 20px 26px; border-bottom: 4px solid #f97316;">
+                    <div style="font-size: 11px; font-weight: 700; color: #5eead4; text-transform: uppercase; letter-spacing: 0.08em;">
+                      Synergy5M ERP Advisory &bull; Ref ${escapeHtml(refCode)}
+                    </div>
+                    <h2 style="margin: 6px 0 0; color: #ffffff; font-size: 19px;">
+                      ${escapeHtml(cleanSubject)}
+                    </h2>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding: 24px 26px;">
+                    <p style="margin: 0 0 12px; font-size: 14.5px; color: #0f172a;">
+                      Dear <strong>${escapeHtml(clientName)}</strong> (${escapeHtml(clientCompany)}),
+                    </p>
+                    <div style="background: #f8fafc; border-left: 4px solid #0e7c86; border-radius: 6px; padding: 14px 16px; font-size: 14px; line-height: 1.65; color: #334155; margin-bottom: 18px;">
+                      ${safeParagraphs}
+                    </div>
+                    <p style="margin: 0; font-size: 12.5px; color: #64748b;">
+                      Selected Plan: <strong>${escapeHtml(planTitle)}</strong> &bull; Reference: <strong>${escapeHtml(refCode)}</strong>
+                    </p>
+                    <p style="margin: 14px 0 0; font-size: 13px; color: #475569; line-height: 1.6;">
+                      Best regards,<br/>
+                      <strong style="color: #0f172a;">Synergy5M ERP Team</strong><br/>
+                      <a href="mailto:sales@synergy5m.com" style="color: #0e7c86; text-decoration: none;">sales@synergy5m.com</a>
+                    </p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </body>
+      </html>
+    `;
+
+    await transporter.sendMail({
+      from: `"Synergy5M ERP Advisory" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+      to: recipientEmail,
+      replyTo: "sales@synergy5m.com",
+      subject: cleanSubject,
+      html: replyHtml,
+    });
+
+    return res.json({
+      success: true,
+      message: `Reply email sent successfully to ${recipientEmail}.`,
+    });
+  } catch (err) {
+    console.error("Error replying to SubscriptionInquiry:", err.message);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to send reply email. Please verify SMTP configuration.",
+    });
+  }
+});
+
 app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
   const { id, type, email, recipientName } = req.body;
   if (!id || !type || !email) {

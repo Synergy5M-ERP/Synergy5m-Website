@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
 import * as XLSX from 'xlsx'; // Make sure to run: npm install xlsx
+import AdminLayout from './components/AdminLayout';
 
 const INITIAL_VENDORS = [
   { id: 1, name: 'Apex Electronics & Parts', phone: '+15550192834', category: 'Hardware', rating: 4.8, avatar: 'https://placehold.co/100x100/3b82f6/ffffff?text=AE' },
@@ -9,12 +9,6 @@ const INITIAL_VENDORS = [
   { id: 4, name: 'Apex Industrial Supplies', phone: '+15550129384', category: 'Hardware', rating: 4.2, avatar: 'https://placehold.co/100x100/8b5cf6/ffffff?text=AI' },
   { id: 5, name: 'EcoCraft Raw Materials', phone: '+15550174839', category: 'Eco Goods', rating: 4.7, avatar: 'https://placehold.co/100x100/ec4899/ffffff?text=EC' }
 ];
-
-const IconLogout = (props) => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" {...props}>
-    <path d="M6 2H3.5A1.5 1.5 0 0 0 2 3.5v9A1.5 1.5 0 0 0 3.5 14H6M10.5 11.5L14 8L10.5 4.5M14 8H6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
 
 const DEFAULT_IMAGES = [
   { id: 'img1', url: 'https://placehold.co/300x300/e0f2fe/0369a1?text=Catalog+A', name: 'Catalog_A.jpg' },
@@ -27,7 +21,6 @@ export default function App() {
   const [selectedVendorIds, setSelectedVendorIds] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
-  const navigate = useNavigate();
 
   // Manual Add Form States
   const [newVendorName, setNewVendorName] = useState('');
@@ -244,33 +237,18 @@ const [newVendorCategory] = useState('General');
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans p-4 sm:p-6 lg:p-8">
-      {/* Top Navigation Bar */}
-      <div style={styles.topBar}>
-        <div style={styles.topBarLeft}>
-          <div style={styles.brandMarkSmall}>A</div>
-          <div>
-            <div style={styles.topBarTitle}>Synergy 5M</div>
-            <div style={styles.topBarSubtitle}>Vendor WhatsApp Dispatch Center</div>
-          </div>
-        </div>
-        <div className="flex items-center gap-3">
-          <button type="button" onClick={() => navigate('/')} style={styles.logoutBtn}>
-            Website
-          </button>
-          <button type="button" onClick={() => navigate('/admin')} style={styles.logoutBtn}>
-            <IconLogout /> Back to Admin Panel
-          </button>
-        </div>
-      </div>
-
+    <AdminLayout
+      title="Whatsapp Broadcast"
+      subtitle="Multi-vendor WhatsApp outreach & media dispatch"
+      activeKey="whatsapp"
+    >
       {toastMessage && (
         <div className="fixed top-5 right-5 z-50 bg-slate-900 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center space-x-3 transition transform animate-bounce">
           <span>{toastMessage}</span>
         </div>
       )}
 
-      <div className="max-w-6xl mx-auto space-y-8 mt-6">
+      <div className="max-w-6xl mx-auto space-y-8">
         
         {/* Header */}
         <header className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
@@ -565,17 +543,6 @@ const [newVendorCategory] = useState('General');
         </div>
 
       </div>
-    </div>
+    </AdminLayout>
   );
 }
-
-
-
-const styles = {
-  topBar: { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "14px 28px", background: "#14524A", color: "#fff" },
-  topBarLeft: { display: "flex", alignItems: "center", gap: "12px" },
-  brandMarkSmall: { width: "34px", height: "34px", borderRadius: "8px", background: "rgba(255,255,255,0.14)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700, fontSize: "13px" },
-  topBarTitle: { fontSize: "15px", fontWeight: 700 },
-  topBarSubtitle: { fontSize: "12px", color: "rgba(255,255,255,0.7)" },
-  logoutBtn: { display: "flex", alignItems: "center", gap: "7px", background: "transparent", color: "#fff", border: "1px solid rgba(255,255,255,0.35)", padding: "8px 14px", borderRadius: "7px", cursor: "pointer", fontSize: "13px" }
-};
