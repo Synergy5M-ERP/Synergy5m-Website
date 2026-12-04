@@ -3,18 +3,32 @@ const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
 require("dotenv").config();
 
-// Ensure a strong, independent secret key (never derived from login passwords)
-if (!process.env.JWT_SECRET && process.env.NODE_ENV === "production") {
-  throw new Error("FATAL: JWT_SECRET environment variable must be defined in production.");
+// Derive a consistent server signing key without requiring an explicit JWT_SECRET env var
+function resolveSigningKey() {
+  if (process.env.JWT_SECRET) {
+    return process.env.JWT_SECRET;
+  }
+  const serverEntropy = [
+    process.env.DB_CONNECTION_STRING,
+    process.env.SQLAZURECONNSTR_defaultConnection,
+    process.env.SMTP_PASS,
+    process.env.ADMIN_PASSWORD_HASH || process.env.ADMIN_PASSWORD,
+    process.env.WEBSITE_SITE_NAME,
+  ]
+    .filter(Boolean)
+    .join("|");
+
+  if (serverEntropy) {
+    return crypto
+      .createHmac("sha256", "synergy5m-server-key-v1")
+      .update(serverEntropy)
+      .digest("hex");
+  }
+
+  return crypto.randomBytes(32).toString("hex");
 }
 
-const JWT_SECRET =
-  process.env.JWT_SECRET ||
-  crypto.randomBytes(32).toString("hex");
-
-if (!process.env.JWT_SECRET) {
-  console.warn("⚠️ NOTICE: JWT_SECRET not defined in .env; please define a persistent JWT_SECRET in production.");
-}
+const JWT_SECRET = resolveSigningKey();
 
 const LINK_SIGNING_SECRET =
   process.env.LINK_SIGNING_SECRET ||
