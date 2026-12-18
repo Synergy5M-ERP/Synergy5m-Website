@@ -674,8 +674,6 @@ function SearchableDropdown({
           fontWeight: value ? "600" : "400",
           color: value ? "#102d50" : "#607089",
           userSelect: "none",
-          marginLeft: "201px !important",
-          marginTop: "12px !important",
         }}
       >
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -1934,7 +1932,7 @@ function NewLandingPage() {
 
             </div>
 
-            <div className="drawer-footer-action" style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+            <div className="drawer-footer-action">
               <a
                 href="https://synergy5m-business-4-profit-platform.azurewebsites.net/"
                 target="_blank"
@@ -1970,48 +1968,17 @@ function NewLandingPage() {
             </div>
             <p className="hero-desc">
               Transforming businesses through <strong>Intelligent ERP Solutions</strong>,
-              <strong> Collective Buying & Selling</strong>, and
+              <strong> Collective Buying & Selling</strong>, and{" "}
               <strong>Strategic Management Consulting</strong> to drive growth,
               efficiency, and stronger business connections.
             </p>
             {/* Responsive Vendor Badge Container */}
-            <div style={{ marginBottom: "20px", display: "flex", justifyContent: "flex-start" }}>
-              <div
-                className="blinking-vendor-badge"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  background: "linear-gradient(135deg, #c1290e 0%, #2a0de8 100%)",
-                  color: "#ffffff",
-                  padding: "6px 16px",
-                  borderRadius: "50px",
-                  fontSize: "14px",
-                  fontWeight: "700",
-                  marginTop: "12px",
-                  marginLeft: "0px", // Removed 200px to prevent overflow on mobile
-                  boxShadow: "0 4px 15px rgba(11, 67, 141, 0.3)",
-                  letterSpacing: "0.5px",
-                  border: "1px solid rgba(255,255,255,0.4)",
-                  maxWidth: "100%",
-                  boxSizing: "border-box"
-                }}
-              >
-                <span style={{
-                  display: "inline-block",
-                  whiteSpace: "nowrap",
-                  color: "wheat",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis"
-                }}>
-                  Available <span style={{
-                    color: "white",
-                    fontSize: "16px",
-                    fontWeight: "800",
-                    display: "inline-block",
-                    animation: "pulseScale 1.5s infinite ease-in-out"
-                  }}>{vendorCount}</span> VENDORS
+            <div className="hero-vendor-badge-wrap">
+              <div className="blinking-vendor-badge hero-vendor-badge">
+                <span className="hero-vendor-badge-text">
+                  Available <span className="hero-vendor-count">{vendorCount}</span> VENDORS
                   {domesticVendorCount > 0 && (
-                    <span style={{ fontSize: "12px", color: "#fef08a", marginLeft: "6px", fontWeight: "700" }}>
+                    <span className="hero-vendor-breakdown">
                       ({domesticVendorCount} Domestic and 🌐 {intlVendorCount} International)
                     </span>
                   )}
@@ -2158,8 +2125,8 @@ function NewLandingPage() {
         {/* ========================================================================= */}
         {/* SECTION 02: COLLECTIVE BUY - DEMAND AGGREGATION & PRODUCTS FOR ENQUIRIES */}
         {/* ========================================================================= */}
-        <section id="collective-buy" className="collective-buy-landing-section section-wrap" style={{ background: "#F5F8FA", padding: "36px 0 24px 0", borderTop: "1px solid #E2E8F0" }}>
-          <div style={{ maxWidth: "1520px", margin: "0 auto", padding: "0 24px" }}>
+        <section id="collective-buy" className="collective-buy-landing-section section-wrap">
+          <div className="cb-section-container">
             {/* <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "20px" }}>
               <div className="section-kicker teal" style={{ margin: 0, padding: "4px 14px", background: "#0E7C86", color: "#fff", borderRadius: "4px", fontWeight: "800", fontSize: "14px" }}>
                 02
@@ -2218,29 +2185,9 @@ function NewLandingPage() {
             </div> */}
 
             {/* Attractive Right-Corner Badge Marquee / Animated Pill */}
-            <div
-              className="blinking-vendor-badge"
-              style={{
-                overflow: "hidden",
-                background: "linear-gradient(135deg, #a0b6d2 0%, #c7d1df 100%)",
-                color: "#ffffff",
-                padding: "6px 16px",
-                borderRadius: "50px",
-                fontSize: "13px",
-                fontWeight: "700",
-                boxShadow: "0 4px 15px rgba(11, 67, 141, 0.3)",
-                display: "flex",
-                alignItems: "center",
-                letterSpacing: "0.5px",
-                border: "1px solid rgba(255,255,255,0.4)"
-              }}
-            >
-              <span style={{
-                display: "inline-block",
-                whiteSpace: "nowrap",
-                color: "black"
-              }}>
-                🔥 WE HAVE <span style={{ color: "#f01a1a", fontSize: "14px" }}>{vendorCount}</span> VENDORS READY TO CONNECT!
+            <div className="blinking-vendor-badge connect-vendor-badge">
+              <span className="connect-vendor-badge-text">
+                🔥 WE HAVE <span className="connect-vendor-count">{vendorCount}</span> VENDORS READY TO CONNECT!
               </span>
             </div>
           </div>

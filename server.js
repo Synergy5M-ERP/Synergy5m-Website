@@ -18,6 +18,10 @@ const {
   generateAdminToken,
   verifyAdminToken,
   isValidAdminRequest,
+  createAdminOtpChallenge,
+  verifyAdminOtpChallenge,
+  reissueAdminOtpChallenge,
+  maskEmailAddress,
   verifyRfqLinkParams,
   buildSignedSupplyOfferUrl,
   verifyOfferViewRef,
@@ -997,7 +1001,7 @@ app.post("/api/trial-request", publicFormLimiter, async (req, res) => {
 });
 
 const SUBSCRIPTION_PLAN_DETAILS = {
-  "One-Time Development & Ownership": {
+  "One-Time Development ": {
     optionLabel: "OPTION 1",
     tagLine: "Maximum flexibility",
     customisationLevel: "Extensive / High Customisation",
@@ -1637,7 +1641,77 @@ function safeConstantTimeStringEqual(a, b) {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-// 1. Admin Login (With JWT & Rate Limiting)
+function resolveAdminOtpRecipient(adminUser) {
+  return String(
+    process.env.ADMIN_OTP_EMAIL ||
+      process.env.SALES_EMAIL ||
+      process.env.SMTP_USER ||
+      (String(adminUser || "").includes("@") ? adminUser : "")
+  ).trim();
+}
+
+async function sendAdminOtpEmail({ recipientEmail, username, otp, expiresInSeconds, ipAddress }) {
+  const validMinutes = Math.max(1, Math.round((expiresInSeconds || 300) / 60));
+  const safeUser = escapeHtml(username || "admin");
+  const safeOtp = escapeHtml(otp);
+  const safeIp = escapeHtml(ipAddress || "Unavailable");
+  const issuedAt = new Date().toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  });
+
+  const mailHtml = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /></head>
+<body style="margin:0;padding:24px;background:#f4f6f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden;">
+    <tr>
+      <td style="background:#0f2a27;padding:20px 24px;color:#ffffff;">
+        <div style="font-size:12px;color:#a7d3cc;margin-bottom:4px;">Synergy5M Admin Security</div>
+        <div style="font-size:18px;font-weight:600;letter-spacing:-0.01em;">Two-step verification code</div>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:24px;">
+        <p style="margin:0 0 14px;font-size:14px;line-height:1.55;color:#374151;">
+          A sign-in attempt for <strong>${safeUser}</strong> requires this one-time verification code to complete authentication.
+        </p>
+        <div style="margin:20px 0;padding:18px 16px;background:#f4f6f6;border:1px solid #d1d5db;border-radius:8px;text-align:center;">
+          <div style="font-size:12px;color:#6b7280;margin-bottom:6px;">One-time verification code</div>
+          <div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:30px;font-weight:600;letter-spacing:8px;color:#0f2a27;">${safeOtp}</div>
+        </div>
+        <p style="margin:0 0 12px;font-size:13px;line-height:1.5;color:#4b5563;">
+          This code expires in <strong>${validMinutes} minutes</strong> and can only be used once.
+        </p>
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px;padding-top:14px;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;">
+          <tr><td style="padding:2px 0;">Requested: ${escapeHtml(issuedAt)} IST</td></tr>
+          <tr><td style="padding:2px 0;">Request IP: ${safeIp}</td></tr>
+        </table>
+        <p style="margin:16px 0 0;font-size:12px;line-height:1.5;color:#6b7280;">
+          If you did not initiate this login, ignore this email and rotate your administrator password immediately.
+        </p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  const senderAddress = process.env.SMTP_USER || recipientEmail;
+  await transporter.sendMail({
+    from: `"Synergy5M Admin Security" <${senderAddress}>`,
+    to: recipientEmail,
+    subject: `[${otp}] Synergy5M Admin verification code`,
+    text: `Your Synergy5M Admin verification code is ${otp}. It expires in ${validMinutes} minutes (${issuedAt} IST, IP: ${ipAddress || "Unavailable"}). If you did not request this login, rotate your administrator password immediately.`,
+    html: mailHtml,
+  });
+}
+
+// 1. Admin Login Step 1 (Password check -> Email 6-digit OTP Challenge)
 app.post("/api/admin/login", loginLimiter, async (req, res) => {
   const { username, password } = req.body || {};
 
@@ -1662,19 +1736,127 @@ app.post("/api/admin/login", loginLimiter, async (req, res) => {
     passMatches = safeConstantTimeStringEqual(inputPass, adminPass);
   }
 
-  if (userMatches && passMatches) {
+  if (!userMatches || !passMatches) {
+    return res.status(401).json({
+      success: false,
+      message: "Invalid credentials",
+    });
+  }
+
+  const isTwoFactorEnabled = String(process.env.ADMIN_2FA_ENABLED || "true").trim().toLowerCase() !== "false";
+  if (!isTwoFactorEnabled) {
     const token = generateAdminToken(adminUser);
     return res.json({
       success: true,
+      requiresOtp: false,
       message: "Login successful",
       token,
       user: adminUser,
     });
   }
 
-  return res.status(401).json({
-    success: false,
-    message: "Invalid credentials",
+  const recipientEmail = resolveAdminOtpRecipient(adminUser);
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASS || !recipientEmail) {
+    return res.status(503).json({
+      success: false,
+      message: "Two-factor email delivery is not configured on the server.",
+    });
+  }
+
+  const challenge = createAdminOtpChallenge(adminUser);
+  try {
+    await sendAdminOtpEmail({
+      recipientEmail,
+      username: adminUser,
+      otp: challenge.otp,
+      expiresInSeconds: challenge.expiresInSeconds,
+      ipAddress: req.ip,
+    });
+  } catch (err) {
+    console.warn("Admin 2FA OTP email delivery failed:", err.message);
+    return res.status(502).json({
+      success: false,
+      message: "Could not send verification code email. Please try again shortly.",
+    });
+  }
+
+  return res.json({
+    success: true,
+    requiresOtp: true,
+    message: "Verification code sent to your registered admin email.",
+    challengeToken: challenge.challengeToken,
+    maskedEmail: maskEmailAddress(recipientEmail),
+    expiresInSeconds: challenge.expiresInSeconds,
+    resendCooldownSeconds: challenge.resendCooldownSeconds,
+    user: adminUser,
+  });
+});
+
+// 1b. Admin Login Step 2 (Verify 6-digit OTP -> Issue Admin Session JWT)
+app.post("/api/admin/verify-otp", loginLimiter, (req, res) => {
+  const { challengeToken, otp } = req.body || {};
+  const check = verifyAdminOtpChallenge(challengeToken, otp);
+  if (!check.valid) {
+    return res.status(check.status || 401).json({
+      success: false,
+      locked: Boolean(check.locked),
+      remainingAttempts: check.remainingAttempts,
+      message: check.message,
+    });
+  }
+
+  const token = generateAdminToken(check.username);
+  return res.json({
+    success: true,
+    message: "Login successful",
+    token,
+    user: check.username,
+  });
+});
+
+// 1c. Admin Login Resend OTP (Cooldown-enforced challenge rotation)
+app.post("/api/admin/resend-otp", loginLimiter, async (req, res) => {
+  const { challengeToken } = req.body || {};
+  const reissued = reissueAdminOtpChallenge(challengeToken);
+  if (!reissued.ok) {
+    return res.status(reissued.status || 400).json({
+      success: false,
+      retryAfterSeconds: reissued.retryAfterSeconds,
+      message: reissued.message,
+    });
+  }
+
+  const recipientEmail = resolveAdminOtpRecipient(reissued.username);
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASS || !recipientEmail) {
+    return res.status(503).json({
+      success: false,
+      message: "Two-factor email delivery is not configured on the server.",
+    });
+  }
+
+  try {
+    await sendAdminOtpEmail({
+      recipientEmail,
+      username: reissued.username,
+      otp: reissued.otp,
+      expiresInSeconds: reissued.expiresInSeconds,
+      ipAddress: req.ip,
+    });
+  } catch (err) {
+    console.warn("Admin 2FA OTP resend failed:", err.message);
+    return res.status(502).json({
+      success: false,
+      message: "Could not resend verification code email. Please try again shortly.",
+    });
+  }
+
+  return res.json({
+    success: true,
+    message: "A new verification code has been sent.",
+    challengeToken: reissued.challengeToken,
+    maskedEmail: maskEmailAddress(recipientEmail),
+    expiresInSeconds: reissued.expiresInSeconds,
+    resendCooldownSeconds: reissued.resendCooldownSeconds,
   });
 });
 

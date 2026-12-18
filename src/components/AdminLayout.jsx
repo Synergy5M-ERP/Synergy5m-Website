@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
+import { clearAdminSession } from "../AdminAuthGuard";
 import {
   LayoutDashboard,
   ClipboardList,
@@ -74,13 +75,8 @@ export default function AdminLayout({
                 : "dashboard");
 
   const defaultLogout = () => {
-    try {
-      localStorage.removeItem("admin_logged_in");
-      localStorage.removeItem("admin_token");
-    } catch {
-      // Ignore storage failures
-    }
-    navigate("/admin");
+    setMobileOpen(false);
+    clearAdminSession(navigate);
   };
 
   const handleToggleSidebar = () => {
@@ -289,9 +285,13 @@ export default function AdminLayout({
 
           <button
             type="button"
-            onClick={onLogout || defaultLogout}
+            onClick={() => {
+              setMobileOpen(false);
+              (onLogout || defaultLogout)();
+            }}
             className="adm-nav-item is-danger"
             title="Log out"
+            aria-label="Log out"
           >
             <LogOut size={17} style={{ flexShrink: 0 }} />
             <span className="adm-nav-label">Log out</span>

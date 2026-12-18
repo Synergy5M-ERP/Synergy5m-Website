@@ -4,6 +4,7 @@ import Swal from "sweetalert2";
 import AdminLayout from "../components/AdminLayout";
 import AdminDashboardOverview from "../components/AdminDashboardOverview";
 import SubscriptionInquiriesPanel from "../components/SubscriptionInquiriesPanel";
+import AdminLogin2FA from "../components/AdminLogin2FA";
 
 jest.mock("sweetalert2", () => ({
   fire: jest.fn(),
@@ -196,5 +197,84 @@ describe("AdminLayout & AdminDashboardOverview", () => {
       );
     });
     expect(onDeleted).toHaveBeenCalled();
+  });
+
+  test("handles two-step admin login with password step, OTP paste, and verification", async () => {
+    const onAuthenticated = jest.fn();
+    global.fetch = jest.fn((url) => {
+      if (url === "/api/admin/login") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              requiresOtp: true,
+              challengeToken: "challenge-jwt-123",
+              maskedEmail: "a***n@synergy5m.com",
+              expiresInSeconds: 300,
+              resendCooldownSeconds: 30,
+              message: "Verification code sent to your registered admin email.",
+            }),
+        });
+      }
+      if (url === "/api/admin/verify-otp") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              token: "final-admin-jwt-999",
+              user: "admin",
+            }),
+        });
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    render(<AdminLogin2FA onAuthenticated={onAuthenticated} />);
+
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "admin" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "secret123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Enter verification code")).toBeInTheDocument();
+    });
+    expect(screen.getByText("a***n@synergy5m.com")).toBeInTheDocument();
+
+    // Back button returns cleanly to Step 1 while keeping username
+    fireEvent.click(screen.getByRole("button", { name: "Back to credentials" }));
+    expect(screen.getByText("Sign in to the admin panel")).toBeInTheDocument();
+    expect(screen.getByLabelText("Username")).toHaveValue("admin");
+
+    // Continue back into Step 2 for OTP paste & verification
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => {
+      expect(screen.getByText("Enter verification code")).toBeInTheDocument();
+    });
+
+    // Test paste across all 6 OTP cells
+    const otpGroup = screen.getByRole("group", { name: "6-digit verification code" });
+    fireEvent.paste(otpGroup, {
+      clipboardData: { getData: () => "482910" },
+    });
+
+    expect(screen.getByLabelText("Verification digit 1 of 6")).toHaveValue("4");
+    expect(screen.getByLabelText("Verification digit 6 of 6")).toHaveValue("0");
+
+    fireEvent.click(screen.getByRole("button", { name: "Verify and sign in" }));
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        "/api/admin/verify-otp",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ challengeToken: "challenge-jwt-123", otp: "482910" }),
+        })
+      );
+    });
+    expect(onAuthenticated).toHaveBeenCalledWith("final-admin-jwt-999");
   });
 });

@@ -13,17 +13,28 @@ export function getAuthHeaders(extraHeaders = {}) {
 }
 
 /**
+ * Clears admin session credentials and redirects to /admin login
+ */
+export function clearAdminSession(navigate, state) {
+  try {
+    localStorage.removeItem('admin_token');
+    localStorage.removeItem('admin_logged_in');
+  } catch {
+    // Ignore storage errors
+  }
+  if (navigate) {
+    navigate('/admin', state ? { replace: true, state } : { replace: true });
+  } else {
+    window.location.href = '/admin';
+  }
+}
+
+/**
  * Global helper to handle token expiration or unauthorized responses
  */
 export function handleAuthError(status, navigate) {
   if (status === 401 || status === 403) {
-    localStorage.removeItem('admin_token');
-    localStorage.removeItem('admin_logged_in');
-    if (navigate) {
-      navigate('/admin', { replace: true, state: { sessionExpired: true } });
-    } else {
-      window.location.href = '/admin';
-    }
+    clearAdminSession(navigate, { sessionExpired: true });
     return true;
   }
   return false;

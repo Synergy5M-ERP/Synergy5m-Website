@@ -9,7 +9,7 @@ export const ERP_ENGAGEMENT_MODELS = [
     id: "option-1",
     optionLabel: "OPTION 1",
     tagLine: "Maximum flexibility",
-    modelTitle: "One-Time Development & Ownership",
+    modelTitle: "One-Time Development ",
     customisationLevel: "Extensive / High Customisation",
     bestSuitedFor: "Best for highly customised ERP needs.",
     tone: "light",

@@ -5,7 +5,7 @@ import { confirmDelete, showDeleteAlert } from "../utils/confirmDelete";
 
 const PLAN_OPTIONS = [
   "All",
-  "One-Time Development & Ownership",
+  "One-Time Development ",
   "Partial Investment + AMC",
   "User-Based Monthly Subscription",
 ];

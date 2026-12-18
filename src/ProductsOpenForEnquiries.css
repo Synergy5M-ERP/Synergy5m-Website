@@ -107,8 +107,8 @@
 
 .showcase-search-box {
   position: relative;
-  flex: 1 1 280px;
-  min-width: 240px;
+  flex: 1 1 min(280px, 100%);
+  min-width: 0;
 }
 
 .showcase-search-icon {
@@ -157,7 +157,9 @@
   cursor: pointer;
   outline: none;
   transition: var(--s5m-transition);
-  min-width: 150px;
+  min-width: 0;
+  flex: 1 1 140px;
+  max-width: 100%;
 }
 
 .showcase-select:focus {
@@ -231,8 +233,8 @@
 /* Product Cards Grid */
 .products-cards-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-  gap: 24px;
+  grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr));
+  gap: 20px;
 }
 
 /* Individual Product Card */
@@ -748,6 +750,22 @@
 }
 
 @media (max-width: 600px) {
+  .showcase-controls-bar {
+    padding: 12px 14px;
+    gap: 10px;
+  }
+
+  .showcase-filter-selects {
+    width: 100%;
+    gap: 8px;
+  }
+
+  .showcase-toast {
+    left: 16px;
+    right: 16px;
+    bottom: 16px;
+  }
+
   .enquiry-form-grid {
     grid-template-columns: 1fr;
   }

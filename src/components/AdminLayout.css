@@ -1,6 +1,7 @@
 .adm-shell {
   display: flex;
-  min-height: 100vh;
+  height: 100vh;
+  overflow: hidden;
   background: #f2f4f5;
   font-family: 'Inter', -apple-system, 'Segoe UI', sans-serif;
   color: #14181c;
@@ -21,6 +22,8 @@
   position: sticky;
   top: 0;
   height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
   z-index: 50;
   box-shadow: 4px 0 24px rgba(15, 23, 42, 0.12);
 }
@@ -31,6 +34,7 @@
 
 .adm-sb-head {
   height: 64px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -111,11 +115,13 @@
 
 .adm-sb-nav {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 12px 10px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 .adm-sb-nav::-webkit-scrollbar {
@@ -130,7 +136,7 @@
 .adm-nav-group {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 
 .adm-group-label {
@@ -207,12 +213,13 @@
 }
 
 .adm-sb-footer {
+  flex-shrink: 0;
   padding: 10px;
   border-top: 1px solid rgba(148, 163, 184, 0.16);
   background: #0a1e33;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .adm-nav-item.is-danger {
@@ -227,14 +234,35 @@
 .adm-main {
   flex: 1;
   min-width: 0;
+  height: 100vh;
+  overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
+}
+
+.adm-main::-webkit-scrollbar {
+  width: 8px;
+}
+
+.adm-main::-webkit-scrollbar-track {
+  background: #eef2f5;
+}
+
+.adm-main::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+
+.adm-main::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
 }
 
 .adm-topbar {
   position: sticky;
   top: 0;
   z-index: 30;
+  flex-shrink: 0;
   min-height: 64px;
   background: #ffffff;
   border-bottom: 1px solid #e2e8f0;
@@ -304,6 +332,18 @@
 }
 
 @media (max-width: 1023px) {
+  .adm-shell {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  .adm-main {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
   .adm-backdrop {
     display: block;
     position: fixed;
@@ -317,8 +357,14 @@
     left: 0;
     top: 0;
     bottom: 0;
+    height: 100dvh;
+    min-height: 100dvh;
     width: 260px !important;
     transform: translateX(-100%);
+  }
+
+  .adm-sb-nav {
+    overflow-y: auto;
   }
 
   .adm-sidebar.is-mobile-open {

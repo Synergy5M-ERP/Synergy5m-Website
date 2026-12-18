@@ -14,6 +14,10 @@ const {
   verifyBuyerOfferRef,
   buildSignedBuyerOfferUrl,
   verifyAdminToken,
+  createAdminOtpChallenge,
+  verifyAdminOtpChallenge,
+  reissueAdminOtpChallenge,
+  maskEmailAddress,
   JWT_SECRET
 } = require('../../auth');
 const jwt = require('jsonwebtoken');
@@ -104,5 +108,48 @@ describe('Vendor & Offer Link Cryptographic Security (HMAC-SHA256)', () => {
     expect(verifyBuyerOfferRef('ALLOC-2026-0001-1', sig)).toBe(true);
     expect(verifyBuyerOfferRef('ALLOC-2026-0001-2', sig)).toBe(false);
     expect(verifyBuyerOfferRef('ALLOC-2026-0001-1', '')).toBe(false);
+  });
+
+  test('enforces single-use, attempt lockouts, and non-admin isolation on 2FA OTP challenges', () => {
+    const challenge = createAdminOtpChallenge('admin');
+    expect(challenge.otp).toMatch(/^\d{6}$/);
+    expect(challenge.expiresInSeconds).toBe(300);
+
+    // 2FA challenge token must NOT pass Admin Bearer middleware
+    expect(
+      isValidAdminRequest({ headers: { authorization: `Bearer ${challenge.challengeToken}` } }).valid
+    ).toBe(false);
+
+    // Immediate resend before cooldown is blocked
+    const earlyResend = reissueAdminOtpChallenge(challenge.challengeToken);
+    expect(earlyResend.ok).toBe(false);
+    expect(earlyResend.status).toBe(429);
+
+    // Valid verification succeeds once, then replay fails
+    const ok = verifyAdminOtpChallenge(challenge.challengeToken, challenge.otp);
+    expect(ok).toEqual({ valid: true, username: 'admin' });
+
+    const replay = verifyAdminOtpChallenge(challenge.challengeToken, challenge.otp);
+    expect(replay.valid).toBe(false);
+    expect(replay.status).toBe(401);
+
+    // Wrong OTP locks after 5 attempts
+    const lockChallenge = createAdminOtpChallenge('admin');
+    const wrongOtp = lockChallenge.otp === '000000' ? '999999' : '000000';
+    for (let i = 1; i <= 4; i += 1) {
+      const attempt = verifyAdminOtpChallenge(lockChallenge.challengeToken, wrongOtp);
+      expect(attempt.valid).toBe(false);
+      expect(attempt.locked).toBe(false);
+      expect(attempt.remainingAttempts).toBe(5 - i);
+    }
+    const fifthAttempt = verifyAdminOtpChallenge(lockChallenge.challengeToken, wrongOtp);
+    expect(fifthAttempt.valid).toBe(false);
+    expect(fifthAttempt.locked).toBe(true);
+    expect(fifthAttempt.status).toBe(429);
+
+    // Even the real OTP cannot unlock a locked challenge
+    expect(verifyAdminOtpChallenge(lockChallenge.challengeToken, lockChallenge.otp).valid).toBe(false);
+
+    expect(maskEmailAddress('admin@synergy5m.com')).toBe('a***n@synergy5m.com');
   });
 });

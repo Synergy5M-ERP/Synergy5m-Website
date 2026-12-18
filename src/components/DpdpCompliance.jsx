@@ -52,12 +52,13 @@ export function DpdpConsentField({
           {...controlledProps}
         />
         <span>
-          I consent to Synergy5M LLP collecting and processing the details submitted in this form for{' '}
-          <strong>{purpose}</strong>, as described in the{' '}
+          By submitting this form, I provide my free, specific, informed, and unambiguous consent to{' '}
+          <strong>Synergy5M LLP</strong> collecting and processing my personal data for{' '}
+          <strong>{purpose}</strong> in accordance with the{' '}
           <button type="button" className="dpdp-inline-link" onClick={() => handleOpen('privacy')}>
             Privacy Policy (DPDP Notice)
           </button>{' '}
-          and{' '}
+          &amp; Personal Data Consent Declaration (DPDP Act, 2023 &amp; DPDP Rules, 2025) and{' '}
           <button type="button" className="dpdp-inline-link" onClick={() => handleOpen('terms')}>
             Terms of Use
           </button>
@@ -65,7 +66,7 @@ export function DpdpConsentField({
         </span>
       </label>
       <div className="dpdp-consent-meta">
-        Zero first-party tracking cookies are used. You can access, correct, erase, or withdraw consent anytime via our{' '}
+        Zero first-party tracking cookies are used. You can access, correct, erase, nominate, or withdraw consent anytime via our{' '}
         <button type="button" className="dpdp-inline-link" onClick={() => handleOpen('rights')}>
           DPDP Data Rights Portal
         </button>{' '}
@@ -166,75 +167,215 @@ export function DpdpLegalContent({ activeTab, onTabChange }) {
         {activeTab === 'privacy' && (
           <div>
             <div className="dpdp-highlight-card">
-              <strong>DPDP Act, 2023 Itemized Notice — Data Fiduciary:</strong> Synergy5M LLP, 501 Fortuna Business Center,
-              Opp. McDonald&apos;s, Pimple Saudagar, Pune - 411027, Maharashtra, India • Grievance / Privacy Contact:{' '}
-              <a href="mailto:info@synergy5m.com" className="dpdp-inline-link">info@synergy5m.com</a> • +91 20 48646699.
+              <div>
+                <strong>Privacy Notice &amp; Personal Data Consent Declaration</strong> —{' '}
+                <em>DPDP Act, 2023 Itemized Notice (in accordance with the Digital Personal Data Protection Act, 2023 and the DPDP Rules, 2025)</em>
+              </div>
+              <div style={{ marginTop: '6px' }}>
+                <strong>Data Fiduciary:</strong> Synergy5M LLP, 501 Fortuna Business Center, Opp. McDonald&apos;s, Pimple Saudagar, Pune – 411027, Maharashtra, India.
+              </div>
+              <div>
+                <strong>Privacy &amp; Grievance Contact:</strong> Email:{' '}
+                <a href="mailto:info@synergy5m.com" className="dpdp-inline-link">info@synergy5m.com</a> • Telephone:{' '}
+                <a href="tel:+912048646699" className="dpdp-inline-link">+91 20 48646699</a> • Website:{' '}
+                <a href="https://synergy5m.com" target="_blank" rel="noopener noreferrer" className="dpdp-inline-link">https://synergy5m.com</a>
+              </div>
             </div>
 
             <div className="dpdp-section">
-              <h3>1. Personal Data Collected & Specified Purposes</h3>
-              <p>We collect only the personal data voluntarily submitted by you for explicit business purposes:</p>
+              <h3>1. Personal Data Collected</h3>
+              <p>
+                Synergy5M LLP collects personal data voluntarily provided by individuals through its website, registration forms, business enquiries, quotations, and commercial interactions. Depending on the nature of the interaction, the information may include:
+              </p>
               <ul>
                 <li>
-                  <strong>Enquiries, Demos &amp; Trial Requests:</strong> Name, business email, mobile number, company name,
-                  and requirement notes — used strictly to schedule demos, provision ERP trials, and respond to your enquiry.
+                  <strong>Identity &amp; Contact Information:</strong> Name, designation, business email address, mobile number, and business contact details.
                 </li>
                 <li>
-                  <strong>Buyer / Seller Registrations &amp; Collective Buying:</strong> Authorized representative contact
-                  details, GSTIN, product requirements, and supporting attachments — used to verify businesses, aggregate
-                  industrial demand, and facilitate commercial quotations.
+                  <strong>Business Information:</strong> Company name, business address, GSTIN, business registration details, and authorised representative information.
                 </li>
                 <li>
-                  <strong>Vendor Quotations &amp; Buyer Allocations:</strong> Authorized contact details and pricing proposals
-                  — processed confidentially under Synergy5M intermediary confidentiality rules (seller/buyer identities are
-                  not exposed directly to one another without platform coordination).
+                  <strong>Commercial Information:</strong> Product specifications, purchase requirements, sales enquiries, quotations, pricing proposals, and transaction-related correspondence.
+                </li>
+                <li>
+                  <strong>Supporting Information:</strong> Documents and attachments voluntarily submitted in connection with vendor registration, buyer registration, business verification, or commercial transactions.
+                </li>
+                <li>
+                  <strong>Technical Information:</strong> Authentication information, session data, and necessary browser storage information associated with the use of our digital platform.
                 </li>
               </ul>
+              <p>We endeavour to collect only information reasonably necessary for the stated purposes.</p>
             </div>
 
             <div className="dpdp-section">
-              <h3>2. Cookies &amp; Browser Storage Disclosure</h3>
-              <ul>
-                <li>
-                  <strong>Zero First-Party Cookies:</strong> Synergy5M does not drop first-party advertising, analytics, or
-                  behavioral tracking cookies.
-                </li>
-                <li>
-                  <strong>Essential Local Storage (`localStorage`):</strong> Used only to preserve unsubmitted quotation/product
-                  drafts, custom packaging type choices, and authenticated admin JWT sessions.
-                </li>
-                <li>
-                  <strong>Third-Party AI Chat Widget:</strong> Pages loading the embedded Jotform AI chat assistant may create
-                  third-party session state managed by Jotform when interacting with support chat.
-                </li>
-              </ul>
+              <h3>2. Specified Purposes of Data Processing</h3>
+              <p>Personal data may be processed for the following specific purposes:</p>
+              <div className="dpdp-purpose-grid">
+                <div className="dpdp-purpose-card">
+                  <h4>A. Business Enquiries, Demonstrations &amp; ERP Trials</h4>
+                  <ul>
+                    <li>Responding to enquiries and requests for information.</li>
+                    <li>Scheduling product demonstrations and ERP trials.</li>
+                    <li>Providing requested business and technical assistance.</li>
+                    <li>Communicating regarding the requested products and services.</li>
+                  </ul>
+                </div>
+
+                <div className="dpdp-purpose-card">
+                  <h4>B. Buyer &amp; Seller Registration</h4>
+                  <ul>
+                    <li>Verifying business credentials and authorised representatives.</li>
+                    <li>Managing buyer and seller registrations.</li>
+                    <li>Facilitating commercial enquiries and business communications.</li>
+                    <li>Maintaining business relationship and registration records.</li>
+                  </ul>
+                </div>
+
+                <div className="dpdp-purpose-card">
+                  <h4>C. Collective Buying &amp; Buyer-Seller Facilitation</h4>
+                  <ul>
+                    <li>Aggregating purchase requirements from registered buyers.</li>
+                    <li>Sharing relevant product specifications and aggregated demand with potential suppliers.</li>
+                    <li>Obtaining and communicating commercial quotations.</li>
+                    <li>Facilitating buyer-seller coordination, commercial negotiations, and order allocation.</li>
+                  </ul>
+                </div>
+
+                <div className="dpdp-purpose-card">
+                  <h4>D. Vendor Quotations &amp; Commercial Transactions</h4>
+                  <ul>
+                    <li>Receiving and processing vendor quotations.</li>
+                    <li>Evaluating commercial offers.</li>
+                    <li>Facilitating buyer-seller communication and transaction coordination.</li>
+                    <li>Maintaining relevant quotation and transaction records.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div className="dpdp-purpose-card" style={{ marginTop: '10px' }}>
+                <h4>E. Platform Administration &amp; Security</h4>
+                <ul>
+                  <li>User authentication and access management, preventing unauthorised access and misuse.</li>
+                  <li>Maintaining system integrity, operational security, and compliance with applicable legal and regulatory requirements.</li>
+                </ul>
+              </div>
             </div>
 
             <div className="dpdp-section">
-              <h3>3. Your Rights Under the DPDP Act, 2023</h3>
-              <p>As a Data Principal, you have the right to:</p>
+              <h3>3. Disclosure &amp; Sharing of Personal Data</h3>
+              <p>
+                Synergy5M LLP does not sell personal data to third-party data brokers. Personal data may be shared with relevant parties only where reasonably necessary for the specified purposes, including:
+              </p>
               <ul>
-                <li>Request summary confirmation and access to personal data processed by us.</li>
-                <li>Request correction, completion, or updating of inaccurate personal data.</li>
-                <li>Request erasure of personal data no longer necessary for the stated business or legal purpose.</li>
-                <li>Withdraw consent previously given for form communications or enquiries.</li>
-                <li>Submit grievances or nominate another individual to exercise your rights.</li>
+                <li>Authorised buyers, sellers, and commercial participants involved in a requested business transaction.</li>
+                <li>Technology, cloud hosting, communication, and IT service providers processing information on our behalf.</li>
+                <li>Professional advisers and government or regulatory authorities where legally required.</li>
               </ul>
               <p>
-                Exercise any right directly in our{' '}
+                Commercial information and business identities are handled in accordance with our intermediary confidentiality practices. Buyer and seller identities are not disclosed directly to one another except where authorised, necessary for the requested transaction, or otherwise legally required.
+              </p>
+            </div>
+
+            <div className="dpdp-section">
+              <h3>4. Cookies, Browser Storage &amp; Third-Party Services</h3>
+              <ul>
+                <li>
+                  <strong>Zero First-Party Cookies:</strong> Our digital platform uses essential browser storage and session-management technologies for operational purposes. We do not intentionally use first-party advertising or behavioural tracking cookies.
+                </li>
+                <li>
+                  <strong>Essential Local Storage (`localStorage`):</strong> Local browser storage may be used for temporary quotation/product drafts, user preferences, and authentication/session management.
+                </li>
+                <li>
+                  <strong>Embedded Third-Party Services:</strong> Embedded third-party services, including Jotform AI Chat, and third-party hosting/technology providers may process technical or session information necessary to operate and secure the platform in accordance with their respective privacy policies.
+                </li>
+              </ul>
+            </div>
+
+            <div className="dpdp-section">
+              <h3>5. Data Retention</h3>
+              <p>
+                Personal data will be retained only for the period necessary to fulfil the specified purposes, maintain legitimate business records, and meet applicable statutory, contractual, and regulatory obligations. When personal data is no longer required and no legal retention obligation applies, it will be securely erased or anonymised in accordance with our retention and deletion procedures.
+              </p>
+            </div>
+
+            <div className="dpdp-section">
+              <h3>6. Data Security</h3>
+              <p>Synergy5M LLP implements reasonable technical and organisational safeguards to protect personal data against unauthorised access, disclosure, alteration, loss, or misuse, including as applicable:</p>
+              <ul>
+                <li>Encrypted data transmission and controlled database access.</li>
+                <li>Role-based access restrictions, secure authentication, and session management.</li>
+                <li>Monitoring, security controls, and appropriate confidentiality and data protection obligations for service providers.</li>
+              </ul>
+            </div>
+
+            <div className="dpdp-section">
+              <h3>7. Rights of Data Principals</h3>
+              <p>Subject to applicable law, individuals whose personal data is processed by Synergy5M LLP may exercise the following rights:</p>
+              <ul>
+                <li>Obtain information about their personal data and its processing.</li>
+                <li>Request correction, completion, or updating of inaccurate or incomplete information.</li>
+                <li>Request erasure of personal data, subject to applicable legal and statutory retention requirements.</li>
+                <li>Withdraw previously granted consent and seek grievance redressal from Synergy5M LLP.</li>
+                <li>Nominate another individual to exercise their rights in accordance with applicable law.</li>
+                <li>Make a complaint to the <strong>Data Protection Board of India</strong> in accordance with the applicable procedure.</li>
+              </ul>
+            </div>
+
+            <div className="dpdp-section">
+              <h3>8. Consent Withdrawal &amp; Grievance Redressal</h3>
+              <p>
+                Individuals may withdraw their consent or exercise their applicable rights through our designated{' '}
                 <button type="button" className="dpdp-inline-link" onClick={() => onTabChange('rights')}>
                   Data Rights &amp; Grievance Form
-                </button>
-                .
+                </button>{' '}
+                (<a href="/dpdp-rights" className="dpdp-inline-link">https://synergy5m.com/dpdp-rights</a>), or contact us at{' '}
+                <a href="mailto:info@synergy5m.com" className="dpdp-inline-link">info@synergy5m.com</a> /{' '}
+                <a href="tel:+912048646699" className="dpdp-inline-link">+91 20 48646699</a>.
+              </p>
+              <p>
+                Withdrawal of consent will not affect the lawfulness of processing undertaken before such withdrawal. It may, however, affect our ability to continue providing services dependent on the withdrawn consent.
               </p>
             </div>
 
             <div className="dpdp-section">
-              <h3>4. Retention &amp; Security Safeguards</h3>
+              <h3>9. Privacy Notice Updates</h3>
               <p>
-                Personal data is protected using encrypted transport, parameterized database access, role-restricted admin
-                authentication, and anti-disintermediation controls. We never sell personal data to third-party data brokers.
+                Synergy5M LLP may periodically update this Privacy Notice to reflect changes in applicable laws, business processes, technology, or data protection practices. The latest version is published on our website.
               </p>
+            </div>
+
+            <div className="dpdp-declaration-card">
+              <h3>Personal Data Consent Declaration</h3>
+              <p style={{ margin: '0 0 6px', fontSize: '13px', color: '#475569' }}>
+                When submitting any Synergy5M LLP form, the Data Principal / Authorised Representative affirms:
+              </p>
+              <ul style={{ margin: '0 0 0 18px', padding: 0, fontSize: '13px', color: '#1e293b' }}>
+                <li>I have read and understood the Synergy5M LLP Privacy Notice.</li>
+                <li>I understand the categories of personal data collected and the specific purposes for which my personal data may be processed.</li>
+                <li>I understand that relevant information may be shared with authorised business participants and service providers as explained in the Privacy Notice.</li>
+                <li>I understand my rights, including my right to withdraw consent and seek grievance redressal.</li>
+                <li>
+                  I hereby provide my free, specific, informed, and unambiguous consent, through affirmative checkbox action, to Synergy5M LLP for processing my personal data for the purposes described in this Privacy Notice.
+                </li>
+              </ul>
+              <div className="dpdp-decl-fields">
+                <div className="dpdp-decl-field">
+                  <strong>Name of Authorised Representative</strong>
+                  Recorded per digital form submission
+                </div>
+                <div className="dpdp-decl-field">
+                  <strong>Company Name &amp; Designation</strong>
+                  Verified from submitted business profile
+                </div>
+                <div className="dpdp-decl-field">
+                  <strong>Consent Status</strong>
+                  Explicit Opt-In Checkbox Required
+                </div>
+                <div className="dpdp-decl-field">
+                  <strong>Date &amp; Audit Timestamp</strong>
+                  UTC Timestamp Logged on Submission
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -425,7 +566,7 @@ export function DpdpLegalModal({ initialTab = 'privacy', isOpen, onClose }) {
                 Synergy5M Privacy &amp; DPDP Act Compliance
               </h2>
               <p className="dpdp-modal-subtitle">
-                Digital Personal Data Protection Act, 2023 Notice, Terms &amp; Data Principal Portal
+                Digital Personal Data Protection Act, 2023 &amp; DPDP Rules, 2025 Notice, Consent Declaration &amp; Data Principal Portal
               </p>
             </div>
           </div>
@@ -475,7 +616,7 @@ export function DpdpStandalonePage({ initialTab = 'privacy' }) {
               <div>
                 <h1 className="dpdp-modal-title">Synergy5M Privacy, Terms &amp; DPDP Portal</h1>
                 <p className="dpdp-modal-subtitle">
-                  Transparency notice &amp; Data Principal rights under India&apos;s DPDP Act, 2023
+                  Transparency notice, Consent Declaration &amp; Data Principal rights under the DPDP Act, 2023 and DPDP Rules, 2025
                 </p>
               </div>
             </div>

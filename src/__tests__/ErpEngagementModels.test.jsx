@@ -23,7 +23,7 @@ describe("ErpEngagementModels", () => {
     // Card points & Option 3 branding items
     expect(screen.getByText("Maximum flexibility")).toBeInTheDocument();
     expect(
-      screen.getAllByText("One-Time Development & Ownership").length
+      screen.getAllByText("One-Time Development ").length
     ).toBeGreaterThanOrEqual(1);
     expect(
       screen.getAllByText("User-Based Monthly Subscription").length

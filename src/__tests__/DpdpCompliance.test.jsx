@@ -51,9 +51,12 @@ describe('DPDP Act 2023 Compliance Components', () => {
     const onClose = jest.fn();
     render(<DpdpLegalModal isOpen={true} initialTab="privacy" onClose={onClose} />);
 
-    // Default tab shows DPDP Privacy Notice & Zero Cookie statement
+    // Default tab shows DPDP Act 2023 & Rules 2025 Privacy Notice, Zero Cookie statement & Consent Declaration
     expect(screen.getByText(/DPDP Act, 2023 Itemized Notice/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/DPDP Rules, 2025/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Zero First-Party Cookies/i)).toBeInTheDocument();
+    expect(screen.getByText(/Data Protection Board of India/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Personal Data Consent Declaration/i })).toBeInTheDocument();
 
     // Switch to Terms of Use tab
     fireEvent.click(screen.getByRole('tab', { name: /Terms of Use/i }));
