@@ -1651,9 +1651,9 @@ function resolveAdminOtpRecipient(adminUser, explicitEmail = "") {
   }
   return String(
     process.env.ADMIN_OTP_EMAIL ||
-      process.env.SALES_EMAIL ||
-      process.env.SMTP_USER ||
-      (String(adminUser || "").includes("@") ? adminUser : "")
+    process.env.SALES_EMAIL ||
+    process.env.SMTP_USER ||
+    (String(adminUser || "").includes("@") ? adminUser : "")
   ).trim();
 }
 
@@ -1786,8 +1786,7 @@ async function sendAdminOtpEmail({ recipientEmail, username, otp, expiresInSecon
         </p>
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px;padding-top:14px;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;">
           <tr><td style="padding:2px 0;">Requested: ${escapeHtml(issuedAt)} IST</td></tr>
-          <tr><td style="padding:2px 0;">Request IP: ${safeIp}</td></tr>
-        </table>
+         </table>
         <p style="margin:16px 0 0;font-size:12px;line-height:1.5;color:#6b7280;">
           If you did not initiate this request, ignore this email and contact your system administrator immediately.
         </p>
@@ -1950,12 +1949,12 @@ app.post("/api/admin/login", loginLimiter, async (req, res) => {
   const challenge = createAdminOtpChallenge(
     authUser.adminId || authUser.email
       ? {
-          username: authUser.username,
-          email: recipientEmail,
-          adminId: authUser.adminId,
-          adminRole: authUser.adminRole,
-          fullName: authUser.fullName,
-        }
+        username: authUser.username,
+        email: recipientEmail,
+        adminId: authUser.adminId,
+        adminRole: authUser.adminRole,
+        fullName: authUser.fullName,
+      }
       : authUser.username
   );
 
@@ -2019,12 +2018,12 @@ app.post("/api/admin/verify-otp", loginLimiter, async (req, res) => {
   const token =
     check.adminId || check.email || check.adminRole
       ? generateAdminToken({
-          username: check.username,
-          email: check.email,
-          adminId: check.adminId,
-          adminRole: check.adminRole,
-          fullName: check.fullName,
-        })
+        username: check.username,
+        email: check.email,
+        adminId: check.adminId,
+        adminRole: check.adminRole,
+        fullName: check.fullName,
+      })
       : generateAdminToken(check.username);
 
   return res.json({
@@ -5655,7 +5654,7 @@ app.post('/api/supply-offers/evaluate', verifyAdminToken, async (req, res) => {
       const winCheck = await pool.request()
         .input('OfferRef', sql.NVarChar(100), offerRef)
         .query(`SELECT TOP 1 * FROM [dbo].[SupplyOfffertbl] WHERE OfferReference = @OfferRef`);
-      
+
       const winningQuote = winCheck.recordset[0];
       if (!winningQuote) {
         return res.status(404).json({ success: false, message: 'Selected quotation not found.' });
@@ -5753,7 +5752,7 @@ app.post('/api/supply-offers/evaluate', verifyAdminToken, async (req, res) => {
           } catch (mErr) {
             console.error("Award email error:", mErr.message);
           }
-        })().catch(() => {});
+        })().catch(() => { });
       }
 
       return res.json({
@@ -5775,7 +5774,7 @@ app.post('/api/supply-offers/evaluate', verifyAdminToken, async (req, res) => {
       const qCheck = await pool.request()
         .input('OfferRef', sql.NVarChar(100), offerRef)
         .query(`SELECT TOP 1 * FROM [dbo].[SupplyOfffertbl] WHERE OfferReference = @OfferRef`);
-      
+
       const quote = qCheck.recordset[0];
       if (!quote) {
         return res.status(404).json({ success: false, message: 'Quotation not found.' });
@@ -5863,7 +5862,7 @@ app.post('/api/supply-offers/evaluate', verifyAdminToken, async (req, res) => {
           } catch (mErr) {
             console.error("Counter-offer email error:", mErr.message);
           }
-        })().catch(() => {});
+        })().catch(() => { });
       }
 
       return res.json({
@@ -7423,11 +7422,11 @@ app.post('/api/buyer-allocations/respond', publicFormLimiter, async (req, res) =
           <div style="padding: 22px 26px; color: #1e293b; font-size: 14px; line-height: 1.6;">
             <p>Dear <strong>${alloc.BuyerCompanyName || alloc.BuyerContactPerson || 'Valued Buyer'}</strong>,</p>
             ${response === 'accept'
-              ? `<p>Thank you! Your selection and approval of <strong>${optionLabel}</strong> for <strong>${alloc.ProductName}</strong> (${finalQty} ${alloc.Uom} at <strong>${currencySym}${unitPrice.toLocaleString('en-IN')}/${alloc.Uom}</strong>, Total: <strong>${currencySym}${finalEstimated.toLocaleString('en-IN')}</strong>) has been confirmed. Our operations team is coordinating next steps and PO execution with the supplier.</p>`
-              : response === 'negotiate'
-                ? `<p>We have received your negotiation request for <strong>${optionLabel}</strong> on <strong>${alloc.ProductName}</strong>${Number.isFinite(parsedNegPrice) ? ` (Target Rate: <strong>${currencySym}${Number(parsedNegPrice).toLocaleString('en-IN')}/${alloc.Uom}</strong>)` : ''}. It has been forwarded confidentially to the supplier so they can submit a revised quotation for your verification.</p>`
-                : `<p>Your decision to decline <strong>${optionLabel}</strong> for <strong>${alloc.ProductName}</strong> has been recorded. If you received other supplier options for this requirement, you can still review or approve them anytime in your portal.</p>`
-            }
+          ? `<p>Thank you! Your selection and approval of <strong>${optionLabel}</strong> for <strong>${alloc.ProductName}</strong> (${finalQty} ${alloc.Uom} at <strong>${currencySym}${unitPrice.toLocaleString('en-IN')}/${alloc.Uom}</strong>, Total: <strong>${currencySym}${finalEstimated.toLocaleString('en-IN')}</strong>) has been confirmed. Our operations team is coordinating next steps and PO execution with the supplier.</p>`
+          : response === 'negotiate'
+            ? `<p>We have received your negotiation request for <strong>${optionLabel}</strong> on <strong>${alloc.ProductName}</strong>${Number.isFinite(parsedNegPrice) ? ` (Target Rate: <strong>${currencySym}${Number(parsedNegPrice).toLocaleString('en-IN')}/${alloc.Uom}</strong>)` : ''}. It has been forwarded confidentially to the supplier so they can submit a revised quotation for your verification.</p>`
+            : `<p>Your decision to decline <strong>${optionLabel}</strong> for <strong>${alloc.ProductName}</strong> has been recorded. If you received other supplier options for this requirement, you can still review or approve them anytime in your portal.</p>`
+        }
             <div style="background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; padding: 10px 14px; margin: 14px 0; font-size: 12.5px; color: #0f766e;">
               🔒 Supplier identities and contact information remain strictly confidential with Synergy5M LLP.
             </div>
@@ -7506,11 +7505,11 @@ app.post('/api/buyer-allocations/respond', publicFormLimiter, async (req, res) =
           <div style="padding: 22px 26px; color: #1e293b; font-size: 14px; line-height: 1.6;">
             <p>Dear <strong>${sellerQuote.VendorName || 'Partner'}</strong>,</p>
             ${response === 'accept'
-              ? `<p>Great news! <strong>${maskedBuyerLabel}</strong> (Delivery Destination: <strong>${maskedBuyerDest}</strong>) has <strong>APPROVED / SELECTED</strong> your quotation (<strong>#${sellerQuote.VendorQuotationNo || sellerQuote.OfferReference}</strong>) for <strong>${sellerQuote.ProductName}</strong>.</p>`
-              : response === 'negotiate'
-                ? `<p><strong>${maskedBuyerLabel}</strong> (Delivery Destination: <strong>${maskedBuyerDest}</strong>) has reviewed your quotation (<strong>#${sellerQuote.VendorQuotationNo || sellerQuote.OfferReference}</strong>) for <strong>${sellerQuote.ProductName}</strong> and requested a <strong>negotiation / price revision</strong>.</p>`
-                : `<p>Please note that <strong>${maskedBuyerLabel}</strong> (Delivery Destination: <strong>${maskedBuyerDest}</strong>) has <strong>declined / did not select</strong> your quotation (<strong>#${sellerQuote.VendorQuotationNo || sellerQuote.OfferReference}</strong>) for <strong>${sellerQuote.ProductName}</strong> in this selection round.</p>`
-            }
+          ? `<p>Great news! <strong>${maskedBuyerLabel}</strong> (Delivery Destination: <strong>${maskedBuyerDest}</strong>) has <strong>APPROVED / SELECTED</strong> your quotation (<strong>#${sellerQuote.VendorQuotationNo || sellerQuote.OfferReference}</strong>) for <strong>${sellerQuote.ProductName}</strong>.</p>`
+          : response === 'negotiate'
+            ? `<p><strong>${maskedBuyerLabel}</strong> (Delivery Destination: <strong>${maskedBuyerDest}</strong>) has reviewed your quotation (<strong>#${sellerQuote.VendorQuotationNo || sellerQuote.OfferReference}</strong>) for <strong>${sellerQuote.ProductName}</strong> and requested a <strong>negotiation / price revision</strong>.</p>`
+            : `<p>Please note that <strong>${maskedBuyerLabel}</strong> (Delivery Destination: <strong>${maskedBuyerDest}</strong>) has <strong>declined / did not select</strong> your quotation (<strong>#${sellerQuote.VendorQuotationNo || sellerQuote.OfferReference}</strong>) for <strong>${sellerQuote.ProductName}</strong> in this selection round.</p>`
+        }
             <div style="background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; padding: 10px 14px; margin: 14px 0; font-size: 12.5px; color: #0f766e;">
               🔒 <strong>Confidentiality Policy:</strong> Buyer company name, contact person, email, and phone remain strictly confidential with Synergy5M LLP. All negotiations and PO steps are coordinated exclusively through Synergy5M.
             </div>
