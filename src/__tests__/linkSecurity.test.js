@@ -17,6 +17,9 @@ const {
   createAdminOtpChallenge,
   verifyAdminOtpChallenge,
   reissueAdminOtpChallenge,
+  createPasswordResetChallenge,
+  verifyPasswordResetChallenge,
+  reissuePasswordResetChallenge,
   maskEmailAddress,
   JWT_SECRET
 } = require('../../auth');
@@ -151,5 +154,100 @@ describe('Vendor & Offer Link Cryptographic Security (HMAC-SHA256)', () => {
     expect(verifyAdminOtpChallenge(lockChallenge.challengeToken, lockChallenge.otp).valid).toBe(false);
 
     expect(maskEmailAddress('admin@synergy5m.com')).toBe('a***n@synergy5m.com');
+  });
+
+  test('binds DB admin email, id, and role across 2FA challenge, resend, and enforces admin-only role', () => {
+    const challenge = createAdminOtpChallenge({
+      adminId: 2,
+      username: 'sales@synergy5m.com',
+      email: 'sales@synergy5m.com',
+      adminRole: 'admin',
+      fullName: 'Sales Admin',
+    });
+
+    const verified = verifyAdminOtpChallenge(challenge.challengeToken, challenge.otp);
+    expect(verified).toEqual({
+      valid: true,
+      username: 'sales@synergy5m.com',
+      email: 'sales@synergy5m.com',
+      adminId: 2,
+      adminRole: 'admin',
+      fullName: 'Sales Admin',
+    });
+
+    const adminJwt = generateAdminToken(verified);
+    const check = isValidAdminRequest({ headers: { authorization: `Bearer ${adminJwt}` } });
+    expect(check.valid).toBe(true);
+    expect(check.admin.role).toBe('admin');
+    expect(check.admin.adminRole).toBe('admin');
+    expect(check.admin.email).toBe('sales@synergy5m.com');
+    expect(check.admin.adminId).toBe(2);
+
+    // Non-admin role accounts must be rejected even if they attempt token generation
+    const nonAdminJwt = generateAdminToken({
+      username: 'viewer@synergy5m.com',
+      email: 'viewer@synergy5m.com',
+      adminId: 9,
+      adminRole: 'viewer',
+    });
+    expect(isValidAdminRequest({ headers: { authorization: `Bearer ${nonAdminJwt}` } }).valid).toBe(false);
+
+    // Backdated challenge (>30s) reissues while keeping original admin email
+    const issuedOld = jwt.sign(
+      {
+        purpose: 'admin_2fa',
+        username: 'sales@synergy5m.com',
+        email: 'sales@synergy5m.com',
+        adminId: 2,
+        adminRole: 'admin',
+        jti: 'old-jti-1234',
+        otpHmac: 'dummy',
+        iat: Math.floor(Date.now() / 1000) - 45,
+      },
+      JWT_SECRET,
+      { expiresIn: 300 }
+    );
+    const reissued = reissueAdminOtpChallenge(issuedOld);
+    expect(reissued.ok).toBe(true);
+    expect(reissued.email).toBe('sales@synergy5m.com');
+    expect(reissued.adminId).toBe(2);
+  });
+
+  test('isolates password-reset OTP challenges from login 2FA and admin bearer tokens', () => {
+    const resetChallenge = createPasswordResetChallenge({
+      adminId: 1,
+      username: 'sales@synergy5m.com',
+      email: 'sales@synergy5m.com',
+      adminRole: 'admin',
+      fullName: 'Sales Admin',
+    });
+
+    // Reset challenge cannot be verified on login 2FA endpoint or as Admin Bearer JWT
+    expect(verifyAdminOtpChallenge(resetChallenge.challengeToken, resetChallenge.otp).valid).toBe(false);
+    expect(
+      isValidAdminRequest({ headers: { authorization: `Bearer ${resetChallenge.challengeToken}` } }).valid
+    ).toBe(false);
+
+    // Login challenge cannot be verified on password reset endpoint
+    const loginChallenge = createAdminOtpChallenge({
+      adminId: 1,
+      username: 'sales@synergy5m.com',
+      email: 'sales@synergy5m.com',
+      adminRole: 'admin',
+    });
+    expect(verifyPasswordResetChallenge(loginChallenge.challengeToken, loginChallenge.otp).valid).toBe(false);
+
+    // Password reset succeeds once and blocks replay
+    const verified = verifyPasswordResetChallenge(resetChallenge.challengeToken, resetChallenge.otp);
+    expect(verified).toEqual({
+      valid: true,
+      username: 'sales@synergy5m.com',
+      email: 'sales@synergy5m.com',
+      adminId: 1,
+      adminRole: 'admin',
+      fullName: 'Sales Admin',
+    });
+    expect(verifyPasswordResetChallenge(resetChallenge.challengeToken, resetChallenge.otp).valid).toBe(false);
+    expect(reissuePasswordResetChallenge(resetChallenge.challengeToken).ok).toBe(false);
   });
 });

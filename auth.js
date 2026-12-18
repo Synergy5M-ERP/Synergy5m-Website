@@ -44,6 +44,17 @@ function constantTimeHexEqual(a, b) {
   }
 }
 
+function isAdminRoleClaim(decoded) {
+  if (!decoded || decoded.role !== "admin") return false;
+  if (
+    decoded.adminRole !== undefined &&
+    String(decoded.adminRole).trim().toLowerCase() !== "admin"
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Check whether an incoming HTTP request carries a valid Admin JWT without sending a 401/403 response.
  */
@@ -56,7 +67,7 @@ function isValidAdminRequest(req) {
   if (!token) return { valid: false, admin: null };
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    if (!decoded || decoded.role !== "admin") {
+    if (!isAdminRoleClaim(decoded)) {
       return { valid: false, admin: null };
     }
     return { valid: true, admin: decoded };
@@ -186,10 +197,23 @@ function buildSignedBuyerOfferUrl(appBaseUrl, allocationRef) {
 /**
  * Generate a signed JWT for Admin
  */
-function generateAdminToken(user) {
+function generateAdminToken(userOrDetails) {
+  if (userOrDetails && typeof userOrDetails === "object") {
+    const normalizedAdminRole =
+      String(userOrDetails.adminRole || "admin").trim().toLowerCase() || "admin";
+    const payload = {
+      username: String(userOrDetails.username || "").trim(),
+      role: normalizedAdminRole === "admin" ? "admin" : normalizedAdminRole,
+      adminRole: normalizedAdminRole,
+    };
+    if (userOrDetails.email) payload.email = String(userOrDetails.email).trim().toLowerCase();
+    if (userOrDetails.adminId) payload.adminId = userOrDetails.adminId;
+    if (userOrDetails.fullName) payload.fullName = String(userOrDetails.fullName).trim();
+    return jwt.sign(payload, JWT_SECRET, { expiresIn: "8h" });
+  }
   return jwt.sign(
     {
-      username: user,
+      username: userOrDetails,
       role: "admin",
     },
     JWT_SECRET,
@@ -217,7 +241,7 @@ function verifyAdminToken(req, res, next) {
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    if (!decoded || decoded.role !== "admin") {
+    if (!isAdminRoleClaim(decoded)) {
       return res.status(403).json({
         success: false,
         message: "Forbidden. Admin role required.",
@@ -253,10 +277,11 @@ function pruneExpiredOtpState(nowMs = Date.now()) {
   }
 }
 
-function computeOtpHmac(jti, username, otp) {
+function computeOtpHmac(purpose, jti, username, otp) {
+  const domain = purpose === "admin_2fa" ? "admin-2fa" : String(purpose || "admin-2fa");
   return crypto
     .createHmac("sha256", LINK_SIGNING_SECRET)
-    .update(`admin-2fa|${jti}|${username}|${otp}`)
+    .update(`${domain}|${jti}|${username}|${otp}`)
     .digest("hex");
 }
 
@@ -271,17 +296,32 @@ function maskEmailAddress(email) {
   return `${local[0]}${"*".repeat(Math.min(local.length - 2, 4))}${local[local.length - 1]}${domain}`;
 }
 
-function createAdminOtpChallenge(username) {
+function createPurposeOtpChallenge(purpose, userOrDetails) {
   pruneExpiredOtpState();
-  const cleanUser = String(username || "").trim();
+  const isObj = userOrDetails && typeof userOrDetails === "object";
+  const cleanUser = String(isObj ? userOrDetails.username || "" : userOrDetails || "").trim();
+  const cleanEmail = isObj && userOrDetails.email ? String(userOrDetails.email).trim().toLowerCase() : "";
+  const adminId = isObj && userOrDetails.adminId ? userOrDetails.adminId : undefined;
+  const adminRole = isObj && userOrDetails.adminRole ? String(userOrDetails.adminRole).trim() : "";
+  const fullName = isObj && userOrDetails.fullName ? String(userOrDetails.fullName).trim() : "";
+
   const otp = String(crypto.randomInt(100000, 1000000));
   const jti = crypto.randomBytes(16).toString("hex");
-  const otpHmac = computeOtpHmac(jti, cleanUser, otp);
-  const challengeToken = jwt.sign(
-    { purpose: "admin_2fa", username: cleanUser, jti, otpHmac },
-    JWT_SECRET,
-    { expiresIn: ADMIN_OTP_TTL_SECONDS }
-  );
+  const otpHmac = computeOtpHmac(purpose, jti, cleanUser, otp);
+  const challengePayload = {
+    purpose,
+    username: cleanUser,
+    jti,
+    otpHmac,
+  };
+  if (cleanEmail) challengePayload.email = cleanEmail;
+  if (adminId !== undefined && adminId !== null) challengePayload.adminId = adminId;
+  if (adminRole) challengePayload.adminRole = adminRole;
+  if (fullName) challengePayload.fullName = fullName;
+
+  const challengeToken = jwt.sign(challengePayload, JWT_SECRET, {
+    expiresIn: ADMIN_OTP_TTL_SECONDS,
+  });
   return {
     otp,
     challengeToken,
@@ -290,31 +330,33 @@ function createAdminOtpChallenge(username) {
   };
 }
 
-function decodeOtpChallengeToken(challengeToken) {
+function decodePurposeOtpChallengeToken(challengeToken, expectedPurpose = "admin_2fa") {
+  const retryPhrase = expectedPurpose === "admin_pwd_reset" ? "start password reset again." : "sign in again.";
   if (!challengeToken || typeof challengeToken !== "string") {
-    return { ok: false, status: 400, message: "Verification session is missing. Please sign in again." };
+    return { ok: false, status: 400, message: `Verification session is missing. Please ${retryPhrase}` };
   }
   try {
     const decoded = jwt.verify(challengeToken, JWT_SECRET);
-    if (!decoded || decoded.purpose !== "admin_2fa" || !decoded.jti || !decoded.username || !decoded.otpHmac) {
-      return { ok: false, status: 401, message: "Invalid verification session. Please sign in again." };
+    if (!decoded || decoded.purpose !== expectedPurpose || !decoded.jti || !decoded.username || !decoded.otpHmac) {
+      return { ok: false, status: 401, message: `Invalid verification session. Please ${retryPhrase}` };
     }
     if (usedOtpChallenges.has(decoded.jti)) {
       return {
         ok: false,
         status: 401,
-        message: "This verification code has already been used or replaced. Please sign in again.",
+        message: `This verification code has already been used or replaced. Please ${retryPhrase}`,
       };
     }
     return { ok: true, decoded };
   } catch (err) {
-    return { ok: false, status: 401, message: "Verification code has expired. Please sign in again." };
+    return { ok: false, status: 401, message: `Verification code has expired. Please ${retryPhrase}` };
   }
 }
 
-function verifyAdminOtpChallenge(challengeToken, otpInput) {
+function verifyPurposeOtpChallenge(challengeToken, otpInput, expectedPurpose = "admin_2fa") {
   pruneExpiredOtpState();
-  const tokenCheck = decodeOtpChallengeToken(challengeToken);
+  const retryPhrase = expectedPurpose === "admin_pwd_reset" ? "start password reset again." : "sign in again.";
+  const tokenCheck = decodePurposeOtpChallengeToken(challengeToken, expectedPurpose);
   if (!tokenCheck.ok) {
     return { valid: false, status: tokenCheck.status, message: tokenCheck.message };
   }
@@ -330,7 +372,7 @@ function verifyAdminOtpChallenge(challengeToken, otpInput) {
       status: 429,
       locked: true,
       remainingAttempts: 0,
-      message: "Too many incorrect verification attempts. Please sign in again.",
+      message: `Too many incorrect verification attempts. Please ${retryPhrase}`,
     };
   }
 
@@ -343,7 +385,7 @@ function verifyAdminOtpChallenge(challengeToken, otpInput) {
     };
   }
 
-  const expectedHmac = computeOtpHmac(decoded.jti, decoded.username, cleanOtp);
+  const expectedHmac = computeOtpHmac(expectedPurpose, decoded.jti, decoded.username, cleanOtp);
   if (!constantTimeHexEqual(expectedHmac, decoded.otpHmac)) {
     const failures = (existingState ? existingState.failures : 0) + 1;
     const remainingAttempts = Math.max(0, ADMIN_OTP_MAX_ATTEMPTS - failures);
@@ -355,7 +397,7 @@ function verifyAdminOtpChallenge(challengeToken, otpInput) {
         status: 429,
         locked: true,
         remainingAttempts: 0,
-        message: "Too many incorrect verification attempts. Please sign in again.",
+        message: `Too many incorrect verification attempts. Please ${retryPhrase}`,
       };
     }
     otpAttemptState.set(decoded.jti, { failures, expMs });
@@ -370,12 +412,17 @@ function verifyAdminOtpChallenge(challengeToken, otpInput) {
 
   usedOtpChallenges.set(decoded.jti, expMs);
   otpAttemptState.delete(decoded.jti);
-  return { valid: true, username: decoded.username };
+  const result = { valid: true, username: decoded.username };
+  if (decoded.email) result.email = decoded.email;
+  if (decoded.adminId !== undefined && decoded.adminId !== null) result.adminId = decoded.adminId;
+  if (decoded.adminRole) result.adminRole = decoded.adminRole;
+  if (decoded.fullName) result.fullName = decoded.fullName;
+  return result;
 }
 
-function reissueAdminOtpChallenge(challengeToken) {
+function reissuePurposeOtpChallenge(challengeToken, expectedPurpose = "admin_2fa") {
   pruneExpiredOtpState();
-  const tokenCheck = decodeOtpChallengeToken(challengeToken);
+  const tokenCheck = decodePurposeOtpChallengeToken(challengeToken, expectedPurpose);
   if (!tokenCheck.ok) {
     return { ok: false, status: tokenCheck.status, message: tokenCheck.message };
   }
@@ -397,8 +444,47 @@ function reissueAdminOtpChallenge(challengeToken) {
   usedOtpChallenges.set(decoded.jti, expMs);
   otpAttemptState.delete(decoded.jti);
 
-  const next = createAdminOtpChallenge(decoded.username);
-  return { ok: true, username: decoded.username, ...next };
+  const challengeInput =
+    decoded.email || decoded.adminId !== undefined || decoded.adminRole || decoded.fullName
+      ? {
+          username: decoded.username,
+          email: decoded.email,
+          adminId: decoded.adminId,
+          adminRole: decoded.adminRole,
+          fullName: decoded.fullName,
+        }
+      : decoded.username;
+  const next = createPurposeOtpChallenge(expectedPurpose, challengeInput);
+  const reissueResult = { ok: true, username: decoded.username, ...next };
+  if (decoded.email) reissueResult.email = decoded.email;
+  if (decoded.adminId !== undefined && decoded.adminId !== null) reissueResult.adminId = decoded.adminId;
+  if (decoded.adminRole) reissueResult.adminRole = decoded.adminRole;
+  if (decoded.fullName) reissueResult.fullName = decoded.fullName;
+  return reissueResult;
+}
+
+function createAdminOtpChallenge(userOrDetails) {
+  return createPurposeOtpChallenge("admin_2fa", userOrDetails);
+}
+
+function verifyAdminOtpChallenge(challengeToken, otpInput) {
+  return verifyPurposeOtpChallenge(challengeToken, otpInput, "admin_2fa");
+}
+
+function reissueAdminOtpChallenge(challengeToken) {
+  return reissuePurposeOtpChallenge(challengeToken, "admin_2fa");
+}
+
+function createPasswordResetChallenge(userOrDetails) {
+  return createPurposeOtpChallenge("admin_pwd_reset", userOrDetails);
+}
+
+function verifyPasswordResetChallenge(challengeToken, otpInput) {
+  return verifyPurposeOtpChallenge(challengeToken, otpInput, "admin_pwd_reset");
+}
+
+function reissuePasswordResetChallenge(challengeToken) {
+  return reissuePurposeOtpChallenge(challengeToken, "admin_pwd_reset");
 }
 
 module.exports = {
@@ -409,6 +495,9 @@ module.exports = {
   createAdminOtpChallenge,
   verifyAdminOtpChallenge,
   reissueAdminOtpChallenge,
+  createPasswordResetChallenge,
+  verifyPasswordResetChallenge,
+  reissuePasswordResetChallenge,
   maskEmailAddress,
   signRfqLinkParams,
   verifyRfqLinkParams,

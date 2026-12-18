@@ -13,12 +13,14 @@ import {
   Send,
   CalendarClock,
   Globe,
+  KeyRound,
   LogOut,
   PanelLeftClose,
   PanelLeftOpen,
   Menu,
   X,
 } from "lucide-react";
+import ChangePasswordModal from "./ChangePasswordModal";
 import "./AdminLayout.css";
 
 const SIDEBAR_STORAGE_KEY = "admin_sidebar_collapsed";
@@ -45,6 +47,7 @@ export default function AdminLayout({
     }
   });
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
 
   useEffect(() => {
     try {
@@ -274,6 +277,20 @@ export default function AdminLayout({
             type="button"
             onClick={() => {
               setMobileOpen(false);
+              setChangePwdOpen(true);
+            }}
+            className="adm-nav-item"
+            title="Change Password"
+            aria-label="Change Password"
+          >
+            <KeyRound size={17} style={{ flexShrink: 0 }} />
+            <span className="adm-nav-label">Change Password</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMobileOpen(false);
               navigate("/");
             }}
             className="adm-nav-item"
@@ -298,6 +315,11 @@ export default function AdminLayout({
           </button>
         </div>
       </aside>
+
+      <ChangePasswordModal
+        isOpen={changePwdOpen}
+        onClose={() => setChangePwdOpen(false)}
+      />
 
       <div className="adm-main">
         <header className="adm-topbar">

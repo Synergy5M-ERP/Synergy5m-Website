@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { getAuthHeaders, clearAdminSession } from './AdminAuthGuard';
+import { getAuthHeaders } from './AdminAuthGuard';
+import { SidebarAccountFooter } from './components/ChangePasswordModal';
 import { confirmDelete, showDeleteAlert } from './utils/confirmDelete';
 import {
   Package,
@@ -43,7 +44,6 @@ import {
 
   Award,
   ShieldCheck,
-  LogOut,
   Pencil
 } from 'lucide-react';
 import './AdminAddProduct.css';
@@ -1454,31 +1454,11 @@ export default function AdminAddProduct({ initialTab }) {
             </div>
           </nav>
 
-          {/* Pinned Sidebar Logout Footer */}
-          <div className="p-2 border-t border-slate-700/60 bg-[#0A1E33]">
-            <div className="relative group">
-              <button
-                type="button"
-                onClick={() => {
-                  setSidebarOpen(false);
-                  clearAdminSession(navigate);
-                }}
-                className={`w-full flex items-center rounded-md text-red-300 hover:bg-red-500/20 hover:text-white transition-all text-sm font-medium ${sidebarCollapsed ? 'justify-center p-2.5' : 'gap-3 px-3 py-2.5'}`}
-                title="Log out"
-                aria-label="Log out"
-              >
-                <LogOut className="w-4 h-4 flex-shrink-0" />
-                {!sidebarCollapsed && <span>Log out</span>}
-              </button>
-              {sidebarCollapsed && (
-                <div className="pointer-events-none absolute left-full top-1/2 -translate-y-1/2 ml-3 hidden lg:flex items-center z-50 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
-                  <div className="bg-[#0A1E33] text-white text-xs font-semibold px-2.5 py-1.5 rounded shadow-lg border border-slate-700 whitespace-nowrap">
-                    Log out
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
+          {/* Pinned Sidebar Account Footer (Change Password & Log out) */}
+          <SidebarAccountFooter
+            sidebarCollapsed={sidebarCollapsed}
+            onCloseMobile={() => setSidebarOpen(false)}
+          />
         </aside>
 
         {/* Backdrop for mobile sidebar */}

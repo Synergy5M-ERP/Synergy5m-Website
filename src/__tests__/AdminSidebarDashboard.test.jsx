@@ -235,7 +235,7 @@ describe("AdminLayout & AdminDashboardOverview", () => {
 
     render(<AdminLogin2FA onAuthenticated={onAuthenticated} />);
 
-    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "admin" } });
+    fireEvent.change(screen.getByLabelText("Username or email"), { target: { value: "admin" } });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "secret123" } });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
@@ -247,7 +247,7 @@ describe("AdminLayout & AdminDashboardOverview", () => {
     // Back button returns cleanly to Step 1 while keeping username
     fireEvent.click(screen.getByRole("button", { name: "Back to credentials" }));
     expect(screen.getByText("Sign in to the admin panel")).toBeInTheDocument();
-    expect(screen.getByLabelText("Username")).toHaveValue("admin");
+    expect(screen.getByLabelText("Username or email")).toHaveValue("admin");
 
     // Continue back into Step 2 for OTP paste & verification
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
@@ -276,5 +276,125 @@ describe("AdminLayout & AdminDashboardOverview", () => {
       );
     });
     expect(onAuthenticated).toHaveBeenCalledWith("final-admin-jwt-999");
+  });
+
+  test("handles Forgot password OTP reset flow in AdminLogin2FA", async () => {
+    global.fetch = jest.fn((url) => {
+      if (url === "/api/admin/forgot-password") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              challengeToken: "reset-challenge-77",
+              maskedEmail: "s***s@synergy5m.com",
+              expiresInSeconds: 300,
+              resendCooldownSeconds: 30,
+              message: "Password reset verification code sent to your registered email.",
+            }),
+        });
+      }
+      if (url === "/api/admin/reset-password") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              username: "sales@synergy5m.com",
+              message: "Password updated successfully. You can now sign in with your new password.",
+            }),
+        });
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    render(<AdminLogin2FA onAuthenticated={jest.fn()} />);
+
+    fireEvent.change(screen.getByLabelText("Username or email"), {
+      target: { value: "sales@synergy5m.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Forgot password?" }));
+
+    expect(screen.getByText("Reset your password")).toBeInTheDocument();
+    expect(screen.getByLabelText("Username or email")).toHaveValue("sales@synergy5m.com");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send reset code" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Create a new password")).toBeInTheDocument();
+    });
+
+    fireEvent.paste(screen.getByRole("group", { name: "6-digit verification code" }), {
+      clipboardData: { getData: () => "654321" },
+    });
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "NewPass@2026" } });
+    fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "NewPass@2026" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset password" }));
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        "/api/admin/reset-password",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            challengeToken: "reset-challenge-77",
+            otp: "654321",
+            newPassword: "NewPass@2026",
+            confirmPassword: "NewPass@2026",
+          }),
+        })
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Sign in to the admin panel")).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText("Password updated successfully. You can now sign in with your new password.")
+    ).toBeInTheDocument();
+  });
+
+  test("opens Change Password modal from AdminLayout sidebar and updates password", async () => {
+    localStorage.setItem("admin_token", "valid-admin-jwt");
+    global.fetch = jest.fn(() =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ success: true, message: "Password changed successfully." }),
+      })
+    );
+
+    render(
+      <AdminLayout title="Dashboard" activeKey="dashboard" onLogout={jest.fn()}>
+        <div>Content</div>
+      </AdminLayout>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Change Password" }));
+    expect(screen.getByRole("dialog", { name: /Change password/i })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "Sales@123" } });
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "SalesNew@456" } });
+    fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "SalesNew@456" } });
+    fireEvent.click(screen.getByRole("button", { name: "Update password" }));
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        "/api/admin/change-password",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            currentPassword: "Sales@123",
+            newPassword: "SalesNew@456",
+            confirmPassword: "SalesNew@456",
+          }),
+        })
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Password changed successfully.")).toBeInTheDocument();
+    });
   });
 });

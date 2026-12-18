@@ -21,6 +21,9 @@ const {
   createAdminOtpChallenge,
   verifyAdminOtpChallenge,
   reissueAdminOtpChallenge,
+  createPasswordResetChallenge,
+  verifyPasswordResetChallenge,
+  reissuePasswordResetChallenge,
   maskEmailAddress,
   verifyRfqLinkParams,
   buildSignedSupplyOfferUrl,
@@ -1641,7 +1644,11 @@ function safeConstantTimeStringEqual(a, b) {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-function resolveAdminOtpRecipient(adminUser) {
+function resolveAdminOtpRecipient(adminUser, explicitEmail = "") {
+  const cleanExplicit = String(explicitEmail || "").trim().toLowerCase();
+  if (cleanExplicit && cleanExplicit.includes("@")) {
+    return cleanExplicit;
+  }
   return String(
     process.env.ADMIN_OTP_EMAIL ||
       process.env.SALES_EMAIL ||
@@ -1650,11 +1657,100 @@ function resolveAdminOtpRecipient(adminUser) {
   ).trim();
 }
 
-async function sendAdminOtpEmail({ recipientEmail, username, otp, expiresInSeconds, ipAddress }) {
+async function checkAdminUsersTableExists(pool) {
+  if (!pool) return false;
+  try {
+    const check = await pool.request().query("SELECT OBJECT_ID('dbo.AdminUsers', 'U') AS TableId");
+    return Boolean(check.recordset && check.recordset[0] && check.recordset[0].TableId);
+  } catch {
+    return false;
+  }
+}
+
+async function findDbAdminByIdentifier(pool, identifier) {
+  const cleanId = String(identifier || "").trim().toLowerCase();
+  if (!pool || !cleanId) return null;
+  const tableReady = await checkAdminUsersTableExists(pool);
+  if (!tableReady) return null;
+  const result = await pool
+    .request()
+    .input("Identifier", sql.NVarChar(200), cleanId)
+    .query(`
+      SELECT TOP 1
+        AdminId,
+        Username,
+        Email,
+        FullName,
+        PasswordHash,
+        Role,
+        IsActive,
+        TwoFactorEnabled,
+        FailedLoginCount,
+        LockedUntil
+      FROM dbo.AdminUsers
+      WHERE LOWER(LTRIM(RTRIM(Username))) = @Identifier
+         OR LOWER(LTRIM(RTRIM(Email))) = @Identifier
+    `);
+  return result.recordset && result.recordset[0] ? result.recordset[0] : null;
+}
+
+async function recordDbAdminFailure(pool, adminRow) {
+  if (!pool || !adminRow || !adminRow.AdminId) return;
+  try {
+    const nextFailCount = Number(adminRow.FailedLoginCount || 0) + 1;
+    await pool
+      .request()
+      .input("AdminId", sql.Int, adminRow.AdminId)
+      .input("FailedCount", sql.Int, nextFailCount)
+      .input("ShouldLock", sql.Bit, nextFailCount >= 5 ? 1 : 0)
+      .query(`
+        UPDATE dbo.AdminUsers
+        SET FailedLoginCount = @FailedCount,
+            LockedUntil = CASE WHEN @ShouldLock = 1 THEN DATEADD(MINUTE, 15, SYSUTCDATETIME()) ELSE LockedUntil END,
+            UpdatedAt = SYSUTCDATETIME()
+        WHERE AdminId = @AdminId
+      `);
+  } catch (err) {
+    console.warn("AdminUsers failure tracking update skipped:", err.message);
+  }
+}
+
+async function recordDbAdminSuccess(pool, adminId, ipAddress) {
+  if (!pool || !adminId) return;
+  try {
+    const tableReady = await checkAdminUsersTableExists(pool);
+    if (!tableReady) return;
+    await pool
+      .request()
+      .input("AdminId", sql.Int, adminId)
+      .input("Ip", sql.NVarChar(64), String(ipAddress || "").slice(0, 64))
+      .query(`
+        UPDATE dbo.AdminUsers
+        SET FailedLoginCount = 0,
+            LockedUntil = NULL,
+            LastLoginAt = SYSUTCDATETIME(),
+            LastLoginIp = @Ip,
+            UpdatedAt = SYSUTCDATETIME()
+        WHERE AdminId = @AdminId
+      `);
+  } catch (err) {
+    console.warn("AdminUsers last-login update skipped:", err.message);
+  }
+}
+
+async function sendAdminOtpEmail({ recipientEmail, username, otp, expiresInSeconds, ipAddress, mode = "login" }) {
   const validMinutes = Math.max(1, Math.round((expiresInSeconds || 300) / 60));
   const safeUser = escapeHtml(username || "admin");
   const safeOtp = escapeHtml(otp);
   const safeIp = escapeHtml(ipAddress || "Unavailable");
+  const isReset = mode === "reset";
+  const headerSubtitle = isReset ? "Password reset verification code" : "Two-step verification code";
+  const bodyIntro = isReset
+    ? `A password reset request for <strong>${safeUser}</strong> requires this one-time verification code to set a new password.`
+    : `A sign-in attempt for <strong>${safeUser}</strong> requires this one-time verification code to complete authentication.`;
+  const emailSubject = isReset
+    ? `[${otp}] Synergy5M Admin password reset code`
+    : `[${otp}] Synergy5M Admin verification code`;
   const issuedAt = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     day: "2-digit",
@@ -1673,13 +1769,13 @@ async function sendAdminOtpEmail({ recipientEmail, username, otp, expiresInSecon
     <tr>
       <td style="background:#0f2a27;padding:20px 24px;color:#ffffff;">
         <div style="font-size:12px;color:#a7d3cc;margin-bottom:4px;">Synergy5M Admin Security</div>
-        <div style="font-size:18px;font-weight:600;letter-spacing:-0.01em;">Two-step verification code</div>
+        <div style="font-size:18px;font-weight:600;letter-spacing:-0.01em;">${headerSubtitle}</div>
       </td>
     </tr>
     <tr>
       <td style="padding:24px;">
         <p style="margin:0 0 14px;font-size:14px;line-height:1.55;color:#374151;">
-          A sign-in attempt for <strong>${safeUser}</strong> requires this one-time verification code to complete authentication.
+          ${bodyIntro}
         </p>
         <div style="margin:20px 0;padding:18px 16px;background:#f4f6f6;border:1px solid #d1d5db;border-radius:8px;text-align:center;">
           <div style="font-size:12px;color:#6b7280;margin-bottom:6px;">One-time verification code</div>
@@ -1693,7 +1789,7 @@ async function sendAdminOtpEmail({ recipientEmail, username, otp, expiresInSecon
           <tr><td style="padding:2px 0;">Request IP: ${safeIp}</td></tr>
         </table>
         <p style="margin:16px 0 0;font-size:12px;line-height:1.5;color:#6b7280;">
-          If you did not initiate this login, ignore this email and rotate your administrator password immediately.
+          If you did not initiate this request, ignore this email and contact your system administrator immediately.
         </p>
       </td>
     </tr>
@@ -1705,69 +1801,168 @@ async function sendAdminOtpEmail({ recipientEmail, username, otp, expiresInSecon
   await transporter.sendMail({
     from: `"Synergy5M Admin Security" <${senderAddress}>`,
     to: recipientEmail,
-    subject: `[${otp}] Synergy5M Admin verification code`,
-    text: `Your Synergy5M Admin verification code is ${otp}. It expires in ${validMinutes} minutes (${issuedAt} IST, IP: ${ipAddress || "Unavailable"}). If you did not request this login, rotate your administrator password immediately.`,
+    subject: emailSubject,
+    text: `Your Synergy5M Admin ${isReset ? "password reset" : "verification"} code is ${otp}. It expires in ${validMinutes} minutes (${issuedAt} IST, IP: ${ipAddress || "Unavailable"}).`,
     html: mailHtml,
   });
 }
 
-// 1. Admin Login Step 1 (Password check -> Email 6-digit OTP Challenge)
+// 1. Admin Login Step 1 (DB AdminUsers + .env fallback -> Per-User Email 6-digit OTP Challenge)
 app.post("/api/admin/login", loginLimiter, async (req, res) => {
   const { username, password } = req.body || {};
 
   const inputUser = typeof username === "string" ? username.trim() : "";
   const inputPass = typeof password === "string" ? password.trim() : "";
-  const adminUser = (process.env.ADMIN_USER || "").trim();
-  const adminPassHash = (process.env.ADMIN_PASSWORD_HASH || "").trim();
-  const adminPass = (process.env.ADMIN_PASSWORD || "").trim();
 
-  if (!adminUser || (!adminPassHash && !adminPass)) {
-    return res.status(503).json({
-      success: false,
-      message: "Admin authentication is not configured on the server.",
-    });
-  }
-
-  const userMatches = safeConstantTimeStringEqual(inputUser, adminUser);
-  let passMatches = false;
-  if (adminPassHash) {
-    passMatches = await bcrypt.compare(inputPass, adminPassHash);
-  } else {
-    passMatches = safeConstantTimeStringEqual(inputPass, adminPass);
-  }
-
-  if (!userMatches || !passMatches) {
+  if (!inputUser || !inputPass) {
     return res.status(401).json({
       success: false,
       message: "Invalid credentials",
     });
   }
 
-  const isTwoFactorEnabled = String(process.env.ADMIN_2FA_ENABLED || "true").trim().toLowerCase() !== "false";
-  if (!isTwoFactorEnabled) {
-    const token = generateAdminToken(adminUser);
+  let authUser = null; // { adminId, username, email, fullName, adminRole, twoFactorEnabled }
+  let dbUserChecked = false;
+
+  try {
+    const pool = await poolPromise;
+    const dbUser = await findDbAdminByIdentifier(pool, inputUser);
+    if (dbUser) {
+      dbUserChecked = true;
+
+      if (!dbUser.IsActive) {
+        return res.status(403).json({
+          success: false,
+          message: "This administrator account is currently disabled.",
+        });
+      }
+
+      if (dbUser.LockedUntil && new Date(dbUser.LockedUntil) > new Date()) {
+        return res.status(429).json({
+          success: false,
+          message: "Account temporarily locked after repeated failed attempts. Please try again later.",
+        });
+      }
+
+      const hasBcryptHash =
+        typeof dbUser.PasswordHash === "string" && /^\$2[aby]\$\d{2}\$/.test(dbUser.PasswordHash);
+      const passMatches = hasBcryptHash
+        ? await bcrypt.compare(inputPass, dbUser.PasswordHash)
+        : false;
+
+      if (!passMatches) {
+        await recordDbAdminFailure(pool, dbUser);
+        return res.status(401).json({
+          success: false,
+          message: "Invalid credentials",
+        });
+      }
+
+      const dbRole = String(dbUser.Role || "").trim().toLowerCase();
+      if (dbRole !== "admin") {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. Only admin role accounts can open the admin panel.",
+        });
+      }
+
+      authUser = {
+        adminId: dbUser.AdminId,
+        username: String(dbUser.Username || dbUser.Email || inputUser).trim(),
+        email: String(dbUser.Email || "").trim().toLowerCase(),
+        fullName: String(dbUser.FullName || "").trim(),
+        adminRole: dbRole,
+        twoFactorEnabled: dbUser.TwoFactorEnabled !== false && dbUser.TwoFactorEnabled !== 0,
+      };
+    }
+  } catch (err) {
+    console.warn("AdminUsers DB lookup error:", err.message);
+  }
+
+  if (!dbUserChecked) {
+    const adminUser = (process.env.ADMIN_USER || "").trim();
+    const adminPassHash = (process.env.ADMIN_PASSWORD_HASH || "").trim();
+    const adminPass = (process.env.ADMIN_PASSWORD || "").trim();
+
+    if (!adminUser || (!adminPassHash && !adminPass)) {
+      return res.status(503).json({
+        success: false,
+        message: "Admin authentication is not configured on the server.",
+      });
+    }
+
+    const userMatches = safeConstantTimeStringEqual(inputUser.toLowerCase(), adminUser.toLowerCase());
+    let passMatches = false;
+    if (adminPassHash) {
+      passMatches = await bcrypt.compare(inputPass, adminPassHash);
+    } else {
+      passMatches = safeConstantTimeStringEqual(inputPass, adminPass);
+    }
+
+    if (!userMatches || !passMatches) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid credentials",
+      });
+    }
+
+    authUser = {
+      adminId: null,
+      username: adminUser,
+      email: resolveAdminOtpRecipient(adminUser),
+      fullName: "",
+      adminRole: "admin",
+      twoFactorEnabled: true,
+    };
+  }
+
+  const globalTwoFactorEnabled =
+    String(process.env.ADMIN_2FA_ENABLED || "true").trim().toLowerCase() !== "false";
+  const requireOtp = globalTwoFactorEnabled && authUser.twoFactorEnabled;
+
+  if (!requireOtp) {
+    if (authUser.adminId) {
+      const pool = await poolPromise;
+      await recordDbAdminSuccess(pool, authUser.adminId, req.ip);
+    }
+    const token = authUser.adminId
+      ? generateAdminToken(authUser)
+      : generateAdminToken(authUser.username);
     return res.json({
       success: true,
       requiresOtp: false,
       message: "Login successful",
       token,
-      user: adminUser,
+      user: authUser.username,
+      email: authUser.email || undefined,
+      adminRole: authUser.adminRole,
     });
   }
 
-  const recipientEmail = resolveAdminOtpRecipient(adminUser);
+  const recipientEmail = resolveAdminOtpRecipient(authUser.username, authUser.email);
   if (!process.env.SMTP_USER || !process.env.SMTP_PASS || !recipientEmail) {
     return res.status(503).json({
       success: false,
-      message: "Two-factor email delivery is not configured on the server.",
+      message: "Two-factor email delivery is not configured for this admin account.",
     });
   }
 
-  const challenge = createAdminOtpChallenge(adminUser);
+  const challenge = createAdminOtpChallenge(
+    authUser.adminId || authUser.email
+      ? {
+          username: authUser.username,
+          email: recipientEmail,
+          adminId: authUser.adminId,
+          adminRole: authUser.adminRole,
+          fullName: authUser.fullName,
+        }
+      : authUser.username
+  );
+
   try {
     await sendAdminOtpEmail({
       recipientEmail,
-      username: adminUser,
+      username: authUser.fullName ? `${authUser.fullName} (${authUser.username})` : authUser.username,
       otp: challenge.otp,
       expiresInSeconds: challenge.expiresInSeconds,
       ipAddress: req.ip,
@@ -1788,12 +1983,12 @@ app.post("/api/admin/login", loginLimiter, async (req, res) => {
     maskedEmail: maskEmailAddress(recipientEmail),
     expiresInSeconds: challenge.expiresInSeconds,
     resendCooldownSeconds: challenge.resendCooldownSeconds,
-    user: adminUser,
+    user: authUser.username,
   });
 });
 
 // 1b. Admin Login Step 2 (Verify 6-digit OTP -> Issue Admin Session JWT)
-app.post("/api/admin/verify-otp", loginLimiter, (req, res) => {
+app.post("/api/admin/verify-otp", loginLimiter, async (req, res) => {
   const { challengeToken, otp } = req.body || {};
   const check = verifyAdminOtpChallenge(challengeToken, otp);
   if (!check.valid) {
@@ -1805,12 +2000,40 @@ app.post("/api/admin/verify-otp", loginLimiter, (req, res) => {
     });
   }
 
-  const token = generateAdminToken(check.username);
+  if (check.adminRole && String(check.adminRole).trim().toLowerCase() !== "admin") {
+    return res.status(403).json({
+      success: false,
+      message: "Access denied. Only admin role accounts can open the admin panel.",
+    });
+  }
+
+  if (check.adminId) {
+    try {
+      const pool = await poolPromise;
+      await recordDbAdminSuccess(pool, check.adminId, req.ip);
+    } catch (err) {
+      console.warn("AdminUsers login timestamp update failed:", err.message);
+    }
+  }
+
+  const token =
+    check.adminId || check.email || check.adminRole
+      ? generateAdminToken({
+          username: check.username,
+          email: check.email,
+          adminId: check.adminId,
+          adminRole: check.adminRole,
+          fullName: check.fullName,
+        })
+      : generateAdminToken(check.username);
+
   return res.json({
     success: true,
     message: "Login successful",
     token,
     user: check.username,
+    email: check.email || undefined,
+    adminRole: check.adminRole || "admin",
   });
 });
 
@@ -1826,18 +2049,18 @@ app.post("/api/admin/resend-otp", loginLimiter, async (req, res) => {
     });
   }
 
-  const recipientEmail = resolveAdminOtpRecipient(reissued.username);
+  const recipientEmail = resolveAdminOtpRecipient(reissued.username, reissued.email);
   if (!process.env.SMTP_USER || !process.env.SMTP_PASS || !recipientEmail) {
     return res.status(503).json({
       success: false,
-      message: "Two-factor email delivery is not configured on the server.",
+      message: "Two-factor email delivery is not configured for this admin account.",
     });
   }
 
   try {
     await sendAdminOtpEmail({
       recipientEmail,
-      username: reissued.username,
+      username: reissued.fullName ? `${reissued.fullName} (${reissued.username})` : reissued.username,
       otp: reissued.otp,
       expiresInSeconds: reissued.expiresInSeconds,
       ipAddress: req.ip,
@@ -1858,6 +2081,494 @@ app.post("/api/admin/resend-otp", loginLimiter, async (req, res) => {
     expiresInSeconds: reissued.expiresInSeconds,
     resendCooldownSeconds: reissued.resendCooldownSeconds,
   });
+});
+
+// 1d. Forgot Password Step 1 — Lookup active admin account & email 6-digit reset OTP
+app.post("/api/admin/forgot-password", loginLimiter, async (req, res) => {
+  const { identifier } = req.body || {};
+  const cleanId = typeof identifier === "string" ? identifier.trim() : "";
+
+  if (!cleanId) {
+    return res.status(400).json({
+      success: false,
+      message: "Please enter your administrator username or email.",
+    });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool || !(await checkAdminUsersTableExists(pool))) {
+      return res.status(503).json({
+        success: false,
+        message: "Database admin accounts are unavailable. Contact your administrator.",
+      });
+    }
+
+    const dbUser = await findDbAdminByIdentifier(pool, cleanId);
+    if (!dbUser || !dbUser.IsActive || String(dbUser.Role || "").trim().toLowerCase() !== "admin") {
+      return res.status(404).json({
+        success: false,
+        message: "No active admin account found for that username or email.",
+      });
+    }
+
+    const recipientEmail = String(dbUser.Email || "").trim().toLowerCase();
+    if (!process.env.SMTP_USER || !process.env.SMTP_PASS || !recipientEmail) {
+      return res.status(503).json({
+        success: false,
+        message: "Password reset email delivery is not configured on the server.",
+      });
+    }
+
+    const challenge = createPasswordResetChallenge({
+      adminId: dbUser.AdminId,
+      username: String(dbUser.Username || recipientEmail).trim(),
+      email: recipientEmail,
+      adminRole: "admin",
+      fullName: String(dbUser.FullName || "").trim(),
+    });
+
+    await sendAdminOtpEmail({
+      recipientEmail,
+      username: dbUser.FullName ? `${dbUser.FullName} (${dbUser.Username})` : dbUser.Username,
+      otp: challenge.otp,
+      expiresInSeconds: challenge.expiresInSeconds,
+      ipAddress: req.ip,
+      mode: "reset",
+    });
+
+    return res.json({
+      success: true,
+      message: "Password reset verification code sent to your registered email.",
+      challengeToken: challenge.challengeToken,
+      maskedEmail: maskEmailAddress(recipientEmail),
+      expiresInSeconds: challenge.expiresInSeconds,
+      resendCooldownSeconds: challenge.resendCooldownSeconds,
+    });
+  } catch (err) {
+    console.warn("Forgot password request error:", err.message);
+    return res.status(502).json({
+      success: false,
+      message: "Could not send password reset email. Please try again shortly.",
+    });
+  }
+});
+
+// 1e. Forgot Password Resend OTP
+app.post("/api/admin/forgot-password/resend", loginLimiter, async (req, res) => {
+  const { challengeToken } = req.body || {};
+  const reissued = reissuePasswordResetChallenge(challengeToken);
+  if (!reissued.ok) {
+    return res.status(reissued.status || 400).json({
+      success: false,
+      retryAfterSeconds: reissued.retryAfterSeconds,
+      message: reissued.message,
+    });
+  }
+
+  const recipientEmail = String(reissued.email || "").trim().toLowerCase();
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASS || !recipientEmail) {
+    return res.status(503).json({
+      success: false,
+      message: "Password reset email delivery is not configured on the server.",
+    });
+  }
+
+  try {
+    await sendAdminOtpEmail({
+      recipientEmail,
+      username: reissued.fullName ? `${reissued.fullName} (${reissued.username})` : reissued.username,
+      otp: reissued.otp,
+      expiresInSeconds: reissued.expiresInSeconds,
+      ipAddress: req.ip,
+      mode: "reset",
+    });
+  } catch (err) {
+    console.warn("Forgot password OTP resend failed:", err.message);
+    return res.status(502).json({
+      success: false,
+      message: "Could not resend password reset code. Please try again shortly.",
+    });
+  }
+
+  return res.json({
+    success: true,
+    message: "A new password reset code has been sent.",
+    challengeToken: reissued.challengeToken,
+    maskedEmail: maskEmailAddress(recipientEmail),
+    expiresInSeconds: reissued.expiresInSeconds,
+    resendCooldownSeconds: reissued.resendCooldownSeconds,
+  });
+});
+
+// 1f. Forgot Password Step 2 — Verify reset OTP & save new bcrypt password
+app.post("/api/admin/reset-password", loginLimiter, async (req, res) => {
+  const { challengeToken, otp, newPassword, confirmPassword } = req.body || {};
+  const cleanPassword = String(newPassword || "");
+  const cleanConfirm = confirmPassword === undefined ? cleanPassword : String(confirmPassword || "");
+
+  if (cleanPassword.length < 8) {
+    return res.status(400).json({
+      success: false,
+      message: "New password must be at least 8 characters long.",
+    });
+  }
+  if (cleanPassword !== cleanConfirm) {
+    return res.status(400).json({
+      success: false,
+      message: "New password and confirm password do not match.",
+    });
+  }
+
+  const check = verifyPasswordResetChallenge(challengeToken, otp);
+  if (!check.valid) {
+    return res.status(check.status || 401).json({
+      success: false,
+      locked: Boolean(check.locked),
+      remainingAttempts: check.remainingAttempts,
+      message: check.message,
+    });
+  }
+
+  if (!check.adminId) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid password reset session.",
+    });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool || !(await checkAdminUsersTableExists(pool))) {
+      return res.status(503).json({
+        success: false,
+        message: "Database connection unavailable.",
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(cleanPassword, 12);
+    const updateRes = await pool
+      .request()
+      .input("AdminId", sql.Int, check.adminId)
+      .input("PasswordHash", sql.NVarChar(255), passwordHash)
+      .query(`
+        UPDATE dbo.AdminUsers
+        SET PasswordHash = @PasswordHash,
+            FailedLoginCount = 0,
+            LockedUntil = NULL,
+            UpdatedAt = SYSUTCDATETIME()
+        OUTPUT INSERTED.AdminId, INSERTED.Email, INSERTED.Username
+        WHERE AdminId = @AdminId
+          AND IsActive = 1
+          AND LOWER(LTRIM(RTRIM(Role))) = 'admin'
+      `);
+
+    if (!updateRes.recordset || updateRes.recordset.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Active admin account not found.",
+      });
+    }
+
+    return res.json({
+      success: true,
+      username: updateRes.recordset[0].Username,
+      message: "Password updated successfully. You can now sign in with your new password.",
+    });
+  } catch (err) {
+    console.error("Admin password reset DB error:", err.message);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to reset password.",
+    });
+  }
+});
+
+// 1g. Change Password for Signed-In Admin (Sidebar modal)
+app.post("/api/admin/change-password", verifyAdminToken, loginLimiter, async (req, res) => {
+  const { currentPassword, newPassword, confirmPassword } = req.body || {};
+  const cleanCurrent = String(currentPassword || "");
+  const cleanNew = String(newPassword || "");
+  const cleanConfirm = confirmPassword === undefined ? cleanNew : String(confirmPassword || "");
+
+  if (!cleanCurrent || !cleanNew) {
+    return res.status(400).json({
+      success: false,
+      message: "Current password and new password are required.",
+    });
+  }
+  if (cleanNew.length < 8) {
+    return res.status(400).json({
+      success: false,
+      message: "New password must be at least 8 characters long.",
+    });
+  }
+  if (cleanNew !== cleanConfirm) {
+    return res.status(400).json({
+      success: false,
+      message: "New password and confirm password do not match.",
+    });
+  }
+  if (cleanCurrent === cleanNew) {
+    return res.status(400).json({
+      success: false,
+      message: "New password must be different from your current password.",
+    });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool || !(await checkAdminUsersTableExists(pool))) {
+      return res.status(503).json({
+        success: false,
+        message: "Database admin accounts are unavailable.",
+      });
+    }
+
+    const identifier = req.admin?.email || req.admin?.username || "";
+    const dbUser = await findDbAdminByIdentifier(pool, identifier);
+    if (!dbUser) {
+      return res.status(400).json({
+        success: false,
+        message: "This session uses an environment fallback account rather than dbo.AdminUsers.",
+      });
+    }
+
+    if (!dbUser.IsActive || String(dbUser.Role || "").trim().toLowerCase() !== "admin") {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Only active admin role accounts can change passwords.",
+      });
+    }
+
+    const hasBcryptHash =
+      typeof dbUser.PasswordHash === "string" && /^\$2[aby]\$\d{2}\$/.test(dbUser.PasswordHash);
+    const currentMatches = hasBcryptHash
+      ? await bcrypt.compare(cleanCurrent, dbUser.PasswordHash)
+      : false;
+
+    if (!currentMatches) {
+      return res.status(401).json({
+        success: false,
+        message: "Current password is incorrect.",
+      });
+    }
+
+    const newHash = await bcrypt.hash(cleanNew, 12);
+    await pool
+      .request()
+      .input("AdminId", sql.Int, dbUser.AdminId)
+      .input("PasswordHash", sql.NVarChar(255), newHash)
+      .query(`
+        UPDATE dbo.AdminUsers
+        SET PasswordHash = @PasswordHash,
+            FailedLoginCount = 0,
+            LockedUntil = NULL,
+            UpdatedAt = SYSUTCDATETIME()
+        WHERE AdminId = @AdminId
+      `);
+
+    return res.json({
+      success: true,
+      message: "Password changed successfully.",
+    });
+  } catch (err) {
+    console.error("Admin change password error:", err.message);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update password.",
+    });
+  }
+});
+
+// 1d. Admin User Directory Management (Protected by verifyAdminToken)
+app.get("/api/admin/users", verifyAdminToken, async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!(await checkAdminUsersTableExists(pool))) {
+      return res.status(404).json({
+        success: false,
+        message: "dbo.AdminUsers table has not been created yet. Run the SQL table script first.",
+      });
+    }
+    const result = await pool.request().query(`
+      SELECT
+        AdminId,
+        Username,
+        Email,
+        FullName,
+        Role,
+        IsActive,
+        TwoFactorEnabled,
+        FailedLoginCount,
+        LockedUntil,
+        LastLoginAt,
+        LastLoginIp,
+        CreatedAt,
+        UpdatedAt
+      FROM dbo.AdminUsers
+      ORDER BY AdminId ASC
+    `);
+    return res.json({ success: true, data: result.recordset || [] });
+  } catch (err) {
+    console.error("Failed to list admin users:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load admin users." });
+  }
+});
+
+app.post("/api/admin/users", verifyAdminToken, async (req, res) => {
+  const { username, email, password, fullName, role, twoFactorEnabled } = req.body || {};
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  const cleanUsername = String(username || cleanEmail).trim();
+  const cleanPassword = String(password || "");
+  const cleanFullName = String(fullName || "").trim();
+  const cleanRole = ["super_admin", "admin", "manager", "viewer"].includes(String(role || "").trim().toLowerCase())
+    ? String(role).trim().toLowerCase()
+    : "admin";
+  const isTwoFactor = twoFactorEnabled === undefined ? true : Boolean(twoFactorEnabled);
+
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ success: false, message: "A valid admin email address is required." });
+  }
+  if (!cleanUsername || cleanUsername.length > 150) {
+    return res.status(400).json({ success: false, message: "Valid username (max 150 characters) is required." });
+  }
+  if (cleanPassword.length < 8) {
+    return res.status(400).json({ success: false, message: "Password must be at least 8 characters long." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!(await checkAdminUsersTableExists(pool))) {
+      return res.status(404).json({
+        success: false,
+        message: "dbo.AdminUsers table has not been created yet. Run the SQL table script first.",
+      });
+    }
+
+    const dupCheck = await pool
+      .request()
+      .input("Username", sql.NVarChar(150), cleanUsername.toLowerCase())
+      .input("Email", sql.NVarChar(200), cleanEmail)
+      .query(`
+        SELECT TOP 1 AdminId
+        FROM dbo.AdminUsers
+        WHERE LOWER(LTRIM(RTRIM(Username))) = @Username
+           OR LOWER(LTRIM(RTRIM(Email))) = @Email
+      `);
+    if (dupCheck.recordset && dupCheck.recordset.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: "An admin account with this username or email already exists.",
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(cleanPassword, 12);
+    const insertRes = await pool
+      .request()
+      .input("Username", sql.NVarChar(150), cleanUsername)
+      .input("Email", sql.NVarChar(200), cleanEmail)
+      .input("FullName", sql.NVarChar(150), cleanFullName || null)
+      .input("PasswordHash", sql.NVarChar(255), passwordHash)
+      .input("Role", sql.NVarChar(50), cleanRole)
+      .input("TwoFactorEnabled", sql.Bit, isTwoFactor ? 1 : 0)
+      .query(`
+        INSERT INTO dbo.AdminUsers (Username, Email, FullName, PasswordHash, Role, IsActive, TwoFactorEnabled)
+        OUTPUT INSERTED.AdminId, INSERTED.Username, INSERTED.Email, INSERTED.FullName, INSERTED.Role, INSERTED.IsActive, INSERTED.TwoFactorEnabled, INSERTED.CreatedAt
+        VALUES (@Username, @Email, @FullName, @PasswordHash, @Role, 1, @TwoFactorEnabled)
+      `);
+
+    return res.status(201).json({
+      success: true,
+      message: "Admin account created securely.",
+      data: insertRes.recordset[0],
+    });
+  } catch (err) {
+    console.error("Failed to create admin user:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to create admin user." });
+  }
+});
+
+app.patch("/api/admin/users/:id", verifyAdminToken, async (req, res) => {
+  const adminId = parseInt(req.params.id, 10);
+  if (!Number.isInteger(adminId) || adminId <= 0) {
+    return res.status(400).json({ success: false, message: "Invalid admin ID." });
+  }
+
+  const { email, fullName, role, isActive, twoFactorEnabled, password } = req.body || {};
+
+  try {
+    const pool = await poolPromise;
+    if (!(await checkAdminUsersTableExists(pool))) {
+      return res.status(404).json({
+        success: false,
+        message: "dbo.AdminUsers table has not been created yet.",
+      });
+    }
+
+    const request = pool.request().input("AdminId", sql.Int, adminId);
+    const updates = ["UpdatedAt = SYSUTCDATETIME()"];
+
+    if (email !== undefined) {
+      const cleanEmail = String(email).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ success: false, message: "Invalid email format." });
+      }
+      request.input("Email", sql.NVarChar(200), cleanEmail);
+      updates.push("Email = @Email");
+    }
+    if (fullName !== undefined) {
+      request.input("FullName", sql.NVarChar(150), String(fullName).trim() || null);
+      updates.push("FullName = @FullName");
+    }
+    if (role !== undefined) {
+      const cleanRole = String(role).trim().toLowerCase();
+      if (!["super_admin", "admin", "manager", "viewer"].includes(cleanRole)) {
+        return res.status(400).json({ success: false, message: "Invalid admin role." });
+      }
+      request.input("Role", sql.NVarChar(50), cleanRole);
+      updates.push("Role = @Role");
+    }
+    if (isActive !== undefined) {
+      request.input("IsActive", sql.Bit, isActive ? 1 : 0);
+      updates.push("IsActive = @IsActive");
+      if (isActive) {
+        updates.push("FailedLoginCount = 0", "LockedUntil = NULL");
+      }
+    }
+    if (twoFactorEnabled !== undefined) {
+      request.input("TwoFactorEnabled", sql.Bit, twoFactorEnabled ? 1 : 0);
+      updates.push("TwoFactorEnabled = @TwoFactorEnabled");
+    }
+    if (password !== undefined && String(password).length > 0) {
+      if (String(password).length < 8) {
+        return res.status(400).json({ success: false, message: "Password must be at least 8 characters long." });
+      }
+      const passwordHash = await bcrypt.hash(String(password), 12);
+      request.input("PasswordHash", sql.NVarChar(255), passwordHash);
+      updates.push("PasswordHash = @PasswordHash", "FailedLoginCount = 0", "LockedUntil = NULL");
+    }
+
+    const updateRes = await request.query(`
+      UPDATE dbo.AdminUsers
+      SET ${updates.join(", ")}
+      OUTPUT INSERTED.AdminId, INSERTED.Username, INSERTED.Email, INSERTED.FullName, INSERTED.Role, INSERTED.IsActive, INSERTED.TwoFactorEnabled, INSERTED.UpdatedAt
+      WHERE AdminId = @AdminId
+    `);
+
+    if (!updateRes.recordset || updateRes.recordset.length === 0) {
+      return res.status(404).json({ success: false, message: "Admin account not found." });
+    }
+
+    return res.json({
+      success: true,
+      message: "Admin account updated.",
+      data: updateRes.recordset[0],
+    });
+  } catch (err) {
+    console.error("Failed to update admin user:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to update admin user." });
+  }
 });
 
 // 2. Fetch Paginated Data for ERP or Buying/Selling
