@@ -9,6 +9,7 @@ import {
   Mail,
   Users,
   FileSpreadsheet,
+  Globe2,
   ArrowUpRight,
 } from "lucide-react";
 
@@ -360,6 +361,7 @@ export default function AdminDashboardOverview({
   const biz = stats?.businessEnquiries || { total: 0, buyers: 0, sellers: 0, both: 0, approved: 0, rejected: 0, pending: 0 };
   const demo = stats?.demoRequests || { total: 0, approved: 0, rejected: 0, pending: 0 };
   const subs = stats?.subscriptionInquiries || { total: 0, byPlan: [] };
+  const gtc = stats?.globalTrade || { total: 0, verified: 0, underReview: 0, submitted: 0 };
   const col = stats?.collective || { products: 0, enquiries: 0, offers: 0, allocations: 0 };
   const out = stats?.outreach || { vendors: 0, emailBatches: 0, emailsSent: 0, emailsFailed: 0 };
   const monthlyTrend = stats?.monthlyTrend || [];
@@ -400,6 +402,15 @@ export default function AdminDashboardOverview({
       bg: "#f5f3ff",
       icon: FileSpreadsheet,
       action: () => onSelectTab("subscription"),
+    },
+    {
+      title: "Global Trade Connect",
+      value: gtc.total,
+      meta: `${gtc.verified} Verified · ${gtc.underReview} In Review`,
+      color: "#062f63",
+      bg: "#eff6ff",
+      icon: Globe2,
+      action: () => onSelectTab("globaltrade"),
     },
     {
       title: "Aggregate Products",

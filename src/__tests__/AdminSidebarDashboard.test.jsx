@@ -4,6 +4,7 @@ import Swal from "sweetalert2";
 import AdminLayout from "../components/AdminLayout";
 import AdminDashboardOverview from "../components/AdminDashboardOverview";
 import SubscriptionInquiriesPanel from "../components/SubscriptionInquiriesPanel";
+import GlobalTradeConnectPanel from "../components/GlobalTradeConnectPanel";
 import AdminLogin2FA from "../components/AdminLogin2FA";
 
 jest.mock("sweetalert2", () => ({
@@ -34,6 +35,8 @@ describe("AdminLayout & AdminDashboardOverview", () => {
       "Dashboard",
       "ERP Requests",
       "Buying & Selling",
+      "Subscription Inquiries",
+      "Global Trade Connect",
       "Aggregate Product",
       "Email Dispatch",
       "Whatsapp Broadcast",
@@ -395,6 +398,202 @@ describe("AdminLayout & AdminDashboardOverview", () => {
     });
     await waitFor(() => {
       expect(screen.getByText("Password changed successfully.")).toBeInTheDocument();
+    });
+  });
+
+  test("replaces sidebar brand mark with custom company logo after login when branding API returns one", async () => {
+    const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+    const payload = btoa(JSON.stringify({ username: "tenant@acme.com", role: "admin" }));
+    localStorage.setItem("admin_token", `${header}.${payload}.sig`);
+
+    global.fetch = jest.fn(() =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            success: true,
+            companyName: "Acme Plastics Ltd",
+            companyLogo: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+          }),
+      })
+    );
+
+    render(
+      <AdminLayout title="Dashboard" activeKey="dashboard" onLogout={jest.fn()}>
+        <div>Workspace</div>
+      </AdminLayout>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByAltText("Acme Plastics Ltd")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Acme Plastics Ltd")).toBeInTheDocument();
+  });
+
+  test("GlobalTradeConnectPanel lists registrations, inspects detail, updates verification status, sends reply email, and deletes", async () => {
+    localStorage.setItem("admin_token", "valid-admin-jwt");
+    Swal.fire.mockResolvedValue({ isConfirmed: true });
+
+    const sampleRow = {
+      RegistrationId: 7,
+      ReferenceId: "GTC-778899",
+      CompanyLegalName: "Deccan Polymers Pvt Ltd",
+      CountryOfRegistration: "India",
+      CompanyEmail: "export@deccanpolymers.in",
+      ContactNumber: "+91 9876543210",
+      BusinessCategories: "Manufacturer, Exporter",
+      VerificationStatus: "Registration Submitted",
+      ProductCount: 1,
+      CountryCount: 2,
+      CreatedAt: "2026-12-23T08:00:00Z",
+    };
+
+    const sampleDetail = {
+      registration: {
+        ...sampleRow,
+        Website: "https://deccanpolymers.in",
+        KeyManagementContact: "Rajesh Kulkarni",
+        RegisteredAddress: "Pune, Maharashtra",
+        indianCompliance: { gstin: "27ABCDE1234F1Z5", iec: "AAACD1234E" },
+        intlCompliance: {},
+        commercialTerms: {
+          currency: "USD",
+          paymentTerms: ["LC at Sight"],
+          incoterms: ["FOB", "CIF"],
+        },
+        businessDirections: ["Export"],
+        preferredCountries: ["UAE", "Vietnam"],
+        certifications: { selected: ["ISO 9001"] },
+        verificationDocs: {
+          companyProfile: [
+            { originalName: "company_cert.pdf", filename: "company_cert-123.pdf" },
+          ],
+        },
+      },
+      products: [
+        {
+          ProductId: 101,
+          ProductName: "PVC Resin K67",
+          ProductCategory: "Industrial Polymers",
+          HsCode: "39041000",
+          ModelGrade: "K67 Suspension Grade",
+          capacity: { monthlyCapacity: "500", moq: "25" },
+          volumeFrequency: { uom: "MT" },
+          attachments: [
+            { originalName: "pvc_tds.pdf", filename: "pvc_tds-456.pdf" },
+          ],
+        },
+      ],
+      countryPreferences: [
+        {
+          PreferenceId: 201,
+          PreferredCountry: "UAE",
+          TradeAgreementGroup: "Bilateral FTAs / CEPAs / ECTAs",
+        },
+        {
+          PreferenceId: 202,
+          PreferredCountry: "Vietnam",
+          TradeAgreementGroup: "ASEAN FTA & Singapore CECA",
+        },
+      ],
+    };
+
+    global.fetch = jest.fn((url, opts = {}) => {
+      if (url.startsWith("/api/admin/global-trade-registrations?")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              data: [sampleRow],
+              pagination: { totalRecords: 1, totalPages: 1, currentPage: 1, limit: 10 },
+            }),
+        });
+      }
+      if (url === "/api/admin/global-trade-registrations/7" && (!opts.method || opts.method === "GET")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ success: true, data: sampleDetail }),
+        });
+      }
+      if (url === "/api/admin/global-trade-registrations/7/status" && opts.method === "PATCH") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              status: "Company Verified",
+              emailSent: true,
+              message: 'Status updated to "Company Verified".',
+            }),
+        });
+      }
+      if (url === "/api/admin/global-trade-registrations/7/reply" && opts.method === "POST") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ success: true, message: "Email sent." }),
+        });
+      }
+      if (url === "/api/admin/global-trade-registrations/7" && opts.method === "DELETE") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ success: true, message: "Deleted." }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) });
+    });
+
+    const onUpdated = jest.fn();
+    render(<GlobalTradeConnectPanel onUnauthorized={jest.fn()} onUpdated={onUpdated} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Deccan Polymers Pvt Ltd")).toBeInTheDocument();
+    });
+    expect(screen.getByText("GTC-778899")).toBeInTheDocument();
+
+    // Open Detail View
+    fireEvent.click(screen.getByRole("button", { name: /View/i }));
+    await waitFor(() => {
+      expect(screen.getByText("PVC Resin K67")).toBeInTheDocument();
+    });
+    expect(screen.getByText("39041000")).toBeInTheDocument();
+    expect(screen.getByText(/Bilateral FTAs \/ CEPAs \/ ECTAs/)).toBeInTheDocument();
+    expect(screen.getByText(/ASEAN FTA & Singapore CECA/)).toBeInTheDocument();
+    expect(screen.getByText(/company_cert\.pdf/)).toBeInTheDocument();
+
+    // Update Verification Status -> Company Verified
+    fireEvent.click(screen.getByRole("button", { name: "Company Verified" }));
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        "/api/admin/global-trade-registrations/7/status",
+        expect.objectContaining({ method: "PATCH" })
+      );
+    });
+    expect(onUpdated).toHaveBeenCalled();
+
+    // Send Reply / Approval Email
+    fireEvent.click(screen.getByRole("button", { name: /Reply \/ Approve via Email/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Send Email/i }));
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        "/api/admin/global-trade-registrations/7/reply",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
+
+    // Delete Registration
+    fireEvent.click(screen.getByRole("button", { name: /Delete Registration/i }));
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        "/api/admin/global-trade-registrations/7",
+        expect.objectContaining({ method: "DELETE" })
+      );
     });
   });
 });

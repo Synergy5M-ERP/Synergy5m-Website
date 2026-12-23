@@ -223,26 +223,13 @@ const generatePassword = (length = 10) => {
 // -------------------------------------------------------------
 const normalizeEmail = (e) => String(e || "").trim().toLowerCase();
 
-// Returns true if the email is already used in BusinessEnquiries
-// (company email or representative email) or already has a user login.
-// To allow rejected companies to re-apply, add:
-//   AND ISNULL(Status, '') <> 'Rejected'
-// to the BusinessEnquiries part of the query.
+// Returns true if the email already has a user login in dbo.HRM_UserTbl.
 async function emailExistsInDb(pool, email) {
   const result = await pool
     .request()
     .input("Email", sql.NVarChar(150), email)
     .query(`
       SELECT TOP 1 1 AS Found
-      FROM dbo.BusinessEnquiries
-      WHERE LOWER(LTRIM(RTRIM(CompanyEmail))) = @Email
-         OR LOWER(LTRIM(RTRIM(RepresentativeEmail))) = @Email
-      UNION ALL
-      SELECT TOP 1 1
-      FROM dbo.TrialRequests
-      WHERE LOWER(LTRIM(RTRIM(Email))) = @Email
-      UNION ALL
-      SELECT TOP 1 1
       FROM dbo.HRM_UserTbl
       WHERE LOWER(LTRIM(RTRIM(username))) = @Email
     `);
@@ -864,7 +851,56 @@ app.post("/api/demo-request", publicFormLimiter, async (req, res) => {
   }
 });
 
-app.post("/api/trial-request", publicFormLimiter, async (req, res) => {
+const ALLOWED_LOGO_MIMES = ["image/png", "image/jpeg", "image/webp"];
+
+const trialLogoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 1024 * 1024 }, // 1 MB max for white-label company logos
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname || "").toLowerCase();
+    const okExt = [".png", ".jpg", ".jpeg", ".webp"].includes(ext);
+    const okMime = ALLOWED_LOGO_MIMES.includes(file.mimetype);
+    if (!okExt || !okMime) {
+      return cb(new Error("Company logo must be a PNG, JPG, or WEBP image (max 1 MB)."));
+    }
+    cb(null, true);
+  },
+});
+
+function hasValidImageMagicBytes(buffer, mimetype) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return false;
+  if (mimetype === "image/png") {
+    return buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+  }
+  if (mimetype === "image/jpeg") {
+    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (mimetype === "image/webp") {
+    return (
+      buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+      buffer.subarray(8, 12).toString("ascii") === "WEBP"
+    );
+  }
+  return false;
+}
+
+function parseTrialLogoMultipart(req, res, next) {
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  if (!ct.includes("multipart/form-data")) {
+    return next();
+  }
+  return trialLogoUpload.single("companyLogo")(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({
+        success: false,
+        message: err.message || "Invalid company logo file.",
+      });
+    }
+    return next();
+  });
+}
+
+app.post("/api/trial-request", publicFormLimiter, parseTrialLogoMultipart, async (req, res) => {
   try {
     const {
       companyName,
@@ -879,13 +915,34 @@ app.post("/api/trial-request", publicFormLimiter, async (req, res) => {
       trialEndDate,
       trialStatus,
       remarks,
-    } = req.body;
+    } = req.body || {};
 
     if (!companyName || !contactPerson || !mobileNo || !email || !subscriptionPlan || !trialStartDate) {
       return res.status(400).json({
         success: false,
         message: "Please fill all mandatory fields marked with *",
       });
+    }
+
+    let companyLogoDataUrl = null;
+    if (req.file && req.file.buffer) {
+      if (!hasValidImageMagicBytes(req.file.buffer, req.file.mimetype)) {
+        return res.status(400).json({
+          success: false,
+          message: "Uploaded logo file is invalid or corrupted. Please use a valid PNG, JPG, or WEBP image.",
+        });
+      }
+      companyLogoDataUrl = `data:${req.file.mimetype};base64,${req.file.buffer.toString("base64")}`;
+    } else if (typeof req.body?.companyLogo === "string" && req.body.companyLogo.trim()) {
+      const candidate = req.body.companyLogo.trim();
+      if (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(candidate) && candidate.length <= 1500000) {
+        companyLogoDataUrl = candidate;
+      } else {
+        return res.status(400).json({
+          success: false,
+          message: "Company logo format is not supported.",
+        });
+      }
     }
 
     const calculatedStatus = trialStatus || "Pending";
@@ -909,26 +966,50 @@ app.post("/api/trial-request", publicFormLimiter, async (req, res) => {
 
     if (pool) {
       try {
-        const query = `
-          DECLARE @NextId INT;
-          SELECT @NextId = ISNULL(MAX(Id), 0) + 1 
-          FROM dbo.TrialRequests WITH (TABLOCKX, HOLDLOCK);
+        const logoColRes = await pool
+          .request()
+          .query("SELECT COL_LENGTH('dbo.TrialRequests', 'CompanyLogo') AS LogoColLen");
+        const hasLogoCol = Boolean(logoColRes.recordset?.[0]?.LogoColLen);
 
-          INSERT INTO dbo.TrialRequests (
-            Id, CompanyName, ContactPerson, MobileNo, Email,
-            Address, GstNo, NumberOfUsers, SubscriptionPlan,
-            TrialStartDate, TrialEndDate, TrialStatus, Remarks,
-            CreatedAt
-          )
-          VALUES (
-            @NextId, @CompanyName, @ContactPerson, @MobileNo, @Email,
-            @Address, @GstNo, @NumberOfUsers, @SubscriptionPlan,
-            @TrialStartDate, @TrialEndDate, @TrialStatus, @Remarks,
-            GETDATE()
-          );
-        `;
+        const query = hasLogoCol
+          ? `
+            DECLARE @NextId INT;
+            SELECT @NextId = ISNULL(MAX(Id), 0) + 1 
+            FROM dbo.TrialRequests WITH (TABLOCKX, HOLDLOCK);
 
-        await pool
+            INSERT INTO dbo.TrialRequests (
+              Id, CompanyName, ContactPerson, MobileNo, Email,
+              Address, GstNo, NumberOfUsers, SubscriptionPlan,
+              TrialStartDate, TrialEndDate, TrialStatus, Remarks,
+              CompanyLogo, CreatedAt
+            )
+            VALUES (
+              @NextId, @CompanyName, @ContactPerson, @MobileNo, @Email,
+              @Address, @GstNo, @NumberOfUsers, @SubscriptionPlan,
+              @TrialStartDate, @TrialEndDate, @TrialStatus, @Remarks,
+              @CompanyLogo, GETDATE()
+            );
+          `
+          : `
+            DECLARE @NextId INT;
+            SELECT @NextId = ISNULL(MAX(Id), 0) + 1 
+            FROM dbo.TrialRequests WITH (TABLOCKX, HOLDLOCK);
+
+            INSERT INTO dbo.TrialRequests (
+              Id, CompanyName, ContactPerson, MobileNo, Email,
+              Address, GstNo, NumberOfUsers, SubscriptionPlan,
+              TrialStartDate, TrialEndDate, TrialStatus, Remarks,
+              CreatedAt
+            )
+            VALUES (
+              @NextId, @CompanyName, @ContactPerson, @MobileNo, @Email,
+              @Address, @GstNo, @NumberOfUsers, @SubscriptionPlan,
+              @TrialStartDate, @TrialEndDate, @TrialStatus, @Remarks,
+              GETDATE()
+            );
+          `;
+
+        const dbReq = pool
           .request()
           .input("CompanyName", sql.NVarChar(250), companyName.trim())
           .input("ContactPerson", sql.NVarChar(150), contactPerson.trim())
@@ -941,8 +1022,12 @@ app.post("/api/trial-request", publicFormLimiter, async (req, res) => {
           .input("TrialStartDate", sql.Date, new Date(trialStartDate))
           .input("TrialEndDate", sql.Date, trialEndDate ? new Date(trialEndDate) : null)
           .input("TrialStatus", sql.NVarChar(50), calculatedStatus)
-          .input("Remarks", sql.NVarChar(sql.MAX), remarks ? remarks.trim() : null)
-          .query(query);
+          .input("Remarks", sql.NVarChar(sql.MAX), remarks ? remarks.trim() : null);
+
+        if (hasLogoCol) {
+          dbReq.input("CompanyLogo", sql.NVarChar(sql.MAX), companyLogoDataUrl);
+        }
+        await dbReq.query(query);
 
         dbSaved = true;
       } catch (dbErr) {
@@ -951,20 +1036,26 @@ app.post("/api/trial-request", publicFormLimiter, async (req, res) => {
     }
 
     if (!dbSaved) {
-      safeAppendJson("trial_requests.jsonl", { ...req.body, submittedAt: new Date().toISOString() });
+      safeAppendJson("trial_requests.jsonl", {
+        ...req.body,
+        hasCompanyLogo: Boolean(companyLogoDataUrl),
+        companyLogo: companyLogoDataUrl,
+        submittedAt: new Date().toISOString(),
+      });
     }
 
     const mailHtml = `
       <div style="font-family: Arial, sans-serif; color: #333; line-height: 1.6;">
         <h2 style="color: #0b5ed7;">New SYN ERP 10 Trial Request</h2>
         <table border="1" cellpadding="8" cellspacing="0" style="border-collapse: collapse; width: 100%; max-width: 600px; border-color: #ddd;">
-          <tr><td><strong>Company Name</strong></td><td>${companyName}</td></tr>
-          <tr><td><strong>Contact Person</strong></td><td>${contactPerson}</td></tr>
-          <tr><td><strong>Mobile No.</strong></td><td>${mobileNo}</td></tr>
-          <tr><td><strong>Email</strong></td><td>${email}</td></tr>
-          <tr><td><strong>Subscription Plan</strong></td><td><strong>${subscriptionPlan}</strong></td></tr>
-          <tr><td><strong>Trial Dates</strong></td><td>${trialStartDate} to ${trialEndDate || "Open"}</td></tr>
-          <tr><td><strong>Status</strong></td><td>${calculatedStatus}</td></tr>
+          <tr><td><strong>Company Name</strong></td><td>${escapeHtml(companyName)}</td></tr>
+          <tr><td><strong>Contact Person</strong></td><td>${escapeHtml(contactPerson)}</td></tr>
+          <tr><td><strong>Mobile No.</strong></td><td>${escapeHtml(mobileNo)}</td></tr>
+          <tr><td><strong>Email</strong></td><td>${escapeHtml(email)}</td></tr>
+          <tr><td><strong>Subscription Plan</strong></td><td><strong>${escapeHtml(subscriptionPlan)}</strong></td></tr>
+          <tr><td><strong>Trial Dates</strong></td><td>${escapeHtml(trialStartDate)} to ${escapeHtml(trialEndDate || "Open")}</td></tr>
+          <tr><td><strong>Status</strong></td><td>${escapeHtml(calculatedStatus)}</td></tr>
+          <tr><td><strong>White-Label Logo</strong></td><td>${companyLogoDataUrl ? "Uploaded (will apply after login upon approval)" : "Not uploaded"}</td></tr>
         </table>
       </div>
     `;
@@ -1482,6 +1573,939 @@ app.post("/api/subscription-inquiry", publicFormLimiter, async (req, res) => {
       success: false,
       message: "Failed to submit plan inquiry. Please try again.",
     });
+  }
+});
+
+// -------------------------------------------------------------
+// 5th Business Vertical: Global Trade Connect Vendor Registration
+// Note: Does NOT auto-create SQL tables; uses sql/global_trade_connect.sql schema.
+// -------------------------------------------------------------
+function parseGlobalTradeMultipart(req, res, next) {
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  if (!ct.includes("multipart/form-data")) {
+    return next();
+  }
+  const uploader = upload.any();
+  return uploader(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({
+        success: false,
+        message: err.message || "Invalid file upload.",
+      });
+    }
+    return next();
+  });
+}
+
+function safeJsonParse(raw, fallback) {
+  if (raw && typeof raw === "object") return raw;
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+app.post("/api/global-trade-connect/register", publicFormLimiter, parseGlobalTradeMultipart, async (req, res) => {
+  try {
+    const bodyData = safeJsonParse(req.body?.payload, req.body || {});
+    const company = bodyData.company || {};
+    const business = bodyData.business || {};
+    const products = Array.isArray(bodyData.products) ? bodyData.products : [];
+    const commercial = bodyData.commercial || {};
+    const countries = bodyData.countries || {};
+    const certifications = bodyData.certifications || {};
+    const partnerships = bodyData.partnerships || {};
+    const consent = bodyData.consent || {};
+
+    const cleanCompany = String(company.legalName || bodyData.companyLegalName || "").trim();
+    const cleanCountry = String(company.countryOfRegistration || bodyData.countryOfRegistration || "").trim();
+    const cleanEmail = String(company.email || bodyData.companyEmail || "").trim().toLowerCase();
+    const cleanPhone = String(company.contactNumber || bodyData.contactNumber || "").trim();
+    const businessCategories = Array.isArray(business.categories) ? business.categories.filter(Boolean) : [];
+    const priorityRankings = Array.isArray(countries.priorityRankings) ? countries.priorityRankings : [];
+
+    const phoneLocalDigits = cleanPhone
+      .replace(/^\+\d{1,4}[\s-]*/, "")
+      .replace(/\s+/g, "");
+    if (!cleanCompany || !cleanCountry || !cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || !cleanPhone) {
+      return res.status(400).json({
+        success: false,
+        message: "Please complete required company legal name, country, official email, and contact number.",
+      });
+    }
+    if (!/^\d{10}$/.test(phoneLocalDigits)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid 10-digit mobile number.",
+      });
+    }
+    if (businessCategories.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Please select at least one business category.",
+      });
+    }
+    const validProducts = products.filter((p) => String(p?.productName || "").trim());
+    if (validProducts.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Please add at least one product with a product name.",
+      });
+    }
+    for (let i = 0; i < validProducts.length; i += 1) {
+      const hs = String(validProducts[i]?.hsCode || "").trim();
+      if (!/^(?:\d{6}|\d{8})$/.test(hs)) {
+        return res.status(400).json({
+          success: false,
+          message: `Please enter a valid 6-digit or 8-digit numeric HS Code for Product #${i + 1}.`,
+        });
+      }
+    }
+    if (!consent.essentialConsent && !bodyData.dpdpConsent) {
+      return res.status(400).json({
+        success: false,
+        message: "Please accept the platform declaration and DPDP privacy consent to submit.",
+      });
+    }
+
+    const uploadedFiles = Array.isArray(req.files) ? req.files : [];
+    const docAttachments = {};
+    const productAttachmentsByIdx = {};
+
+    uploadedFiles.forEach((f) => {
+      const fileMeta = {
+        originalName: f.originalname,
+        filename: f.filename,
+        mimetype: f.mimetype,
+        size: f.size,
+      };
+      const prodMatch = /^productFiles_(\d+)_(.+)$/.exec(f.fieldname || "");
+      if (prodMatch) {
+        const idx = prodMatch[1];
+        const kind = prodMatch[2];
+        if (!productAttachmentsByIdx[idx]) productAttachmentsByIdx[idx] = [];
+        productAttachmentsByIdx[idx].push({ kind, ...fileMeta });
+      } else {
+        const key = f.fieldname || "document";
+        if (!docAttachments[key]) docAttachments[key] = [];
+        docAttachments[key].push(fileMeta);
+      }
+    });
+
+    const referenceId = `GTC-${Date.now().toString().slice(-6)}`;
+    const pool = await poolPromise;
+    let savedToDb = false;
+
+    if (pool) {
+      try {
+        const tblCheck = await pool
+          .request()
+          .query("SELECT OBJECT_ID('dbo.GlobalTradeRegistrations', 'U') AS Tid");
+        const hasMainTable = Boolean(tblCheck.recordset && tblCheck.recordset[0] && tblCheck.recordset[0].Tid);
+
+        if (hasMainTable) {
+          const transaction = new sql.Transaction(pool);
+          await transaction.begin();
+          try {
+            const regRes = await new sql.Request(transaction)
+              .input("ReferenceId", sql.NVarChar(40), referenceId)
+              .input("CompanyLegalName", sql.NVarChar(250), cleanCompany)
+              .input("BrandTradeName", sql.NVarChar(200), String(company.brandName || "").trim() || null)
+              .input("CountryOfRegistration", sql.NVarChar(120), cleanCountry)
+              .input("YearOfEstablishment", sql.NVarChar(10), String(company.yearEstablished || "").trim() || null)
+              .input("CompanyRegNumber", sql.NVarChar(120), String(company.registrationNumber || "").trim() || null)
+              .input("LegalConstitution", sql.NVarChar(80), String(company.legalConstitution || "").trim() || null)
+              .input("RegisteredAddress", sql.NVarChar(500), String(company.registeredAddress || "").trim() || null)
+              .input("FactoryAddresses", sql.NVarChar(1000), String(company.factoryAddresses || "").trim() || null)
+              .input("Website", sql.NVarChar(255), String(company.website || "").trim() || null)
+              .input("CompanyEmail", sql.NVarChar(255), cleanEmail)
+              .input("ContactNumber", sql.NVarChar(60), cleanPhone)
+              .input("CompanyProfile", sql.NVarChar(sql.MAX), String(company.companyProfile || "").trim() || null)
+              .input("AnnualTurnoverUsd", sql.NVarChar(100), String(company.annualTurnoverUsd || "").trim() || null)
+              .input("EmployeeRange", sql.NVarChar(80), String(company.employeeRange || "").trim() || null)
+              .input("ManufacturingLocations", sql.NVarChar(500), String(company.manufacturingLocations || "").trim() || null)
+              .input("KeyManagementContact", sql.NVarChar(250), String(company.keyManagementContact || "").trim() || null)
+              .input("AuthorizedRepresentative", sql.NVarChar(400), String(company.authorizedRep || "").trim() || null)
+              .input("IndianComplianceJson", sql.NVarChar(sql.MAX), JSON.stringify(company.indianFields || {}))
+              .input("IntlComplianceJson", sql.NVarChar(sql.MAX), JSON.stringify(company.internationalFields || {}))
+              .input("BusinessCategories", sql.NVarChar(1000), businessCategories.join(", "))
+              .input("InvolvedInIntlTrade", sql.Bit, (business.involvedInIntlTrade === true || business.involvedInIntlTrade === "Yes") ? 1 : 0)
+              .input("CurrentExportCountries", sql.NVarChar(500), String(business.currentExportCountries || "").trim() || null)
+              .input("CurrentImportCountries", sql.NVarChar(500), String(business.currentImportCountries || "").trim() || null)
+              .input("HasIntlDistribution", sql.Bit, business.hasIntlDistribution === "Yes" ? 1 : 0)
+              .input("WantsNewOverseasRelations", sql.Bit, business.wantsNewOverseasRelations === "No" ? 0 : 1)
+              .input("CommercialTermsJson", sql.NVarChar(sql.MAX), JSON.stringify(commercial))
+              .input("BusinessDirectionsJson", sql.NVarChar(sql.MAX), JSON.stringify(countries.directions || []))
+              .input("PreferredCountriesJson", sql.NVarChar(sql.MAX), JSON.stringify(countries.selectedCountries || []))
+              .input("FtaReadinessJson", sql.NVarChar(sql.MAX), JSON.stringify(countries.ftaReadiness || {}))
+              .input("CertificationsJson", sql.NVarChar(sql.MAX), JSON.stringify(certifications))
+              .input("PartnershipsJson", sql.NVarChar(sql.MAX), JSON.stringify(partnerships))
+              .input("VerificationDocsJson", sql.NVarChar(sql.MAX), JSON.stringify(docAttachments))
+              .input("EssentialConsent", sql.Bit, 1)
+              .input("MarketingConsent", sql.Bit, consent.marketingConsent ? 1 : 0)
+              .input("SubmittedIp", sql.NVarChar(64), String(req.ip || "").slice(0, 64))
+              .query(`
+                INSERT INTO dbo.GlobalTradeRegistrations (
+                  ReferenceId, CompanyLegalName, BrandTradeName, CountryOfRegistration, YearOfEstablishment,
+                  CompanyRegNumber, LegalConstitution, RegisteredAddress, FactoryAddresses, Website,
+                  CompanyEmail, ContactNumber, CompanyProfile, AnnualTurnoverUsd, EmployeeRange,
+                  ManufacturingLocations, KeyManagementContact, AuthorizedRepresentative,
+                  IndianComplianceJson, IntlComplianceJson, BusinessCategories, InvolvedInIntlTrade,
+                  CurrentExportCountries, CurrentImportCountries, HasIntlDistribution, WantsNewOverseasRelations,
+                  CommercialTermsJson, BusinessDirectionsJson, PreferredCountriesJson, FtaReadinessJson,
+                  CertificationsJson, PartnershipsJson, VerificationDocsJson, EssentialConsent,
+                  MarketingConsent, SubmittedIp
+                )
+                OUTPUT INSERTED.RegistrationId
+                VALUES (
+                  @ReferenceId, @CompanyLegalName, @BrandTradeName, @CountryOfRegistration, @YearOfEstablishment,
+                  @CompanyRegNumber, @LegalConstitution, @RegisteredAddress, @FactoryAddresses, @Website,
+                  @CompanyEmail, @ContactNumber, @CompanyProfile, @AnnualTurnoverUsd, @EmployeeRange,
+                  @ManufacturingLocations, @KeyManagementContact, @AuthorizedRepresentative,
+                  @IndianComplianceJson, @IntlComplianceJson, @BusinessCategories, @InvolvedInIntlTrade,
+                  @CurrentExportCountries, @CurrentImportCountries, @HasIntlDistribution, @WantsNewOverseasRelations,
+                  @CommercialTermsJson, @BusinessDirectionsJson, @PreferredCountriesJson, @FtaReadinessJson,
+                  @CertificationsJson, @PartnershipsJson, @VerificationDocsJson, @EssentialConsent,
+                  @MarketingConsent, @SubmittedIp
+                );
+              `);
+
+            const registrationId = regRes.recordset[0].RegistrationId;
+
+            const prodTblCheck = await new sql.Request(transaction).query(
+              "SELECT OBJECT_ID('dbo.GlobalTradeProducts', 'U') AS Tid"
+            );
+            if (prodTblCheck.recordset?.[0]?.Tid) {
+              for (let idx = 0; idx < products.length; idx += 1) {
+                const p = products[idx] || {};
+                const pName = String(p.productName || "").trim();
+                if (!pName) continue;
+                await new sql.Request(transaction)
+                  .input("RegistrationId", sql.Int, registrationId)
+                  .input("ProductName", sql.NVarChar(250), pName)
+                  .input("ProductCategory", sql.NVarChar(150), String(p.category || "").trim() || null)
+                  .input("ProductSubcategory", sql.NVarChar(150), String(p.subcategory || "").trim() || null)
+                  .input("ProductDescription", sql.NVarChar(sql.MAX), String(p.description || "").trim() || null)
+                  .input("BrandName", sql.NVarChar(150), String(p.brandName || "").trim() || null)
+                  .input("ModelGrade", sql.NVarChar(150), String(p.modelGrade || "").trim() || null)
+                  .input("HsCode", sql.NVarChar(20), String(p.hsCode || "").trim() || null)
+                  .input("NationalTariffCode", sql.NVarChar(30), String(p.nationalTariffCode || "").trim() || null)
+                  .input("CountryOfOrigin", sql.NVarChar(120), String(p.countryOfOrigin || "").trim() || null)
+                  .input("ManufacturingType", sql.NVarChar(80), String(p.manufacturingType || "").trim() || null)
+                  .input("SpecsJson", sql.NVarChar(sql.MAX), JSON.stringify(p.specs || {}))
+                  .input("CapacityJson", sql.NVarChar(sql.MAX), JSON.stringify(p.capacity || {}))
+                  .input("VolumeFrequencyJson", sql.NVarChar(sql.MAX), JSON.stringify(p.volume || {}))
+                  .input("AttachmentsJson", sql.NVarChar(sql.MAX), JSON.stringify(productAttachmentsByIdx[String(idx)] || []))
+                  .query(`
+                    INSERT INTO dbo.GlobalTradeProducts (
+                      RegistrationId, ProductName, ProductCategory, ProductSubcategory, ProductDescription,
+                      BrandName, ModelGrade, HsCode, NationalTariffCode, CountryOfOrigin,
+                      ManufacturingType, SpecsJson, CapacityJson, VolumeFrequencyJson, AttachmentsJson
+                    )
+                    VALUES (
+                      @RegistrationId, @ProductName, @ProductCategory, @ProductSubcategory, @ProductDescription,
+                      @BrandName, @ModelGrade, @HsCode, @NationalTariffCode, @CountryOfOrigin,
+                      @ManufacturingType, @SpecsJson, @CapacityJson, @VolumeFrequencyJson, @AttachmentsJson
+                    );
+                  `);
+              }
+            }
+
+            const prefTblCheck = await new sql.Request(transaction).query(
+              "SELECT OBJECT_ID('dbo.GlobalTradeCountryPreferences', 'U') AS Tid"
+            );
+            if (prefTblCheck.recordset?.[0]?.Tid) {
+              for (let idx = 0; idx < priorityRankings.length; idx += 1) {
+                const pref = priorityRankings[idx] || {};
+                const prefCountry = String(pref.country || "").trim();
+                if (!prefCountry) continue;
+                await new sql.Request(transaction)
+                  .input("RegistrationId", sql.Int, registrationId)
+                  .input("PreferredCountry", sql.NVarChar(120), prefCountry)
+                  .input("TradeAgreementGroup", sql.NVarChar(120), String(pref.agreementGroup || "").trim() || null)
+                  .input("BusinessDirection", sql.NVarChar(80), String(pref.direction || "").trim() || null)
+                  .input("PriorityLevel", sql.NVarChar(40), String(pref.priority || "Medium").trim())
+                  .input("TargetProduct", sql.NVarChar(250), String(pref.targetProduct || "").trim() || null)
+                  .input("ExpectedAnnualVolume", sql.NVarChar(100), String(pref.expectedVolume || "").trim() || null)
+                  .input("ExpectedAnnualValueUsd", sql.NVarChar(100), String(pref.expectedValueUsd || "").trim() || null)
+                  .input("PreferredBusinessType", sql.NVarChar(150), String(pref.businessType || "").trim() || null)
+                  .input("ExpectedCommencement", sql.NVarChar(80), String(pref.commencement || "").trim() || null)
+                  .input("FtaQualificationStatus", sql.NVarChar(80), String(countries.ftaReadiness?.qualifiesPreferential || "").trim() || null)
+                  .query(`
+                    INSERT INTO dbo.GlobalTradeCountryPreferences (
+                      RegistrationId, PreferredCountry, TradeAgreementGroup, BusinessDirection, PriorityLevel,
+                      TargetProduct, ExpectedAnnualVolume, ExpectedAnnualValueUsd, PreferredBusinessType,
+                      ExpectedCommencement, FtaQualificationStatus
+                    )
+                    VALUES (
+                      @RegistrationId, @PreferredCountry, @TradeAgreementGroup, @BusinessDirection, @PriorityLevel,
+                      @TargetProduct, @ExpectedAnnualVolume, @ExpectedAnnualValueUsd, @PreferredBusinessType,
+                      @ExpectedCommencement, @FtaQualificationStatus
+                    );
+                  `);
+              }
+            }
+
+            await transaction.commit();
+            savedToDb = true;
+          } catch (txErr) {
+            await transaction.rollback();
+            throw txErr;
+          }
+        }
+      } catch (dbErr) {
+        console.warn("GlobalTradeConnect DB insert skipped/failed, using JSONL fallback:", dbErr.message);
+      }
+    }
+
+    if (!savedToDb) {
+      safeAppendJson("global_trade_registrations.jsonl", {
+        referenceId,
+        company,
+        business,
+        products,
+        commercial,
+        countries,
+        certifications,
+        partnerships,
+        docAttachments,
+        productAttachmentsByIdx,
+        consent,
+        submittedAt: new Date().toISOString(),
+      });
+    }
+
+    const repName = String(company.authorizedRep || company.keyManagementContact || cleanCompany).trim();
+    const productsHtml = products
+      .filter((p) => String(p?.productName || "").trim())
+      .map(
+        (p) =>
+          `<tr>
+            <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#0f2a47;">${escapeHtml(p.productName)}</td>
+            <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#475569;">${escapeHtml(p.category || "-")}</td>
+            <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#0f2a47;">${escapeHtml(p.hsCode || "Pending")}</td>
+          </tr>`
+      )
+      .join("");
+
+    const selectedMarketList = [
+      ...(Array.isArray(countries.selectedCountries) ? countries.selectedCountries : []),
+      ...priorityRankings.map((r) => r.country).filter(Boolean),
+    ]
+      .filter((v, i, arr) => v && arr.indexOf(v) === i)
+      .slice(0, 12);
+
+    const vendorThankYouHtml = `<!DOCTYPE html>
+<html lang="en">
+<body style="margin:0;padding:24px;background:#f4f6f8;font-family:'Segoe UI',Arial,sans-serif;color:#1e293b;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #dbe3ec;border-radius:12px;overflow:hidden;">
+    <tr>
+      <td style="background:#062f63;padding:24px 28px;border-bottom:4px solid #f45b18;color:#ffffff;">
+        <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#fdba74;font-weight:700;">Synergy5M LLP &bull; Global Trade Connect</div>
+        <h1 style="margin:8px 0 4px;font-size:21px;font-weight:700;color:#ffffff;">Thank You for Registering, ${escapeHtml(repName)}</h1>
+        <p style="margin:0;font-size:13px;color:#cbd5e1;">Early Vendor Registration Confirmed &bull; Reference <strong>${escapeHtml(referenceId)}</strong></p>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:24px 28px;">
+        <p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#334155;">
+          Thank you for submitting your company and product registration for <strong>Synergy5M Global Trade Connect</strong> — connecting Indian manufacturers with global buyers and international manufacturers with Indian buyers.
+        </p>
+        <p style="margin:0 0 18px;font-size:14px;line-height:1.6;color:#334155;">
+          Our international trade facilitation team is currently building and onboarding early partners for this new vertical. We have recorded your company credentials and will contact you back shortly to verify your documents and match relevant trade opportunities.
+        </p>
+        <table width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #e2e8f0;border-radius:8px;font-size:13px;margin-bottom:18px;">
+          <tr>
+            <td width="38%" style="padding:9px 12px;background:#f8fafc;color:#475569;border-bottom:1px solid #e2e8f0;"><strong>Reference ID</strong></td>
+            <td style="padding:9px 12px;font-family:monospace;color:#0f172a;border-bottom:1px solid #e2e8f0;">${escapeHtml(referenceId)}</td>
+          </tr>
+          <tr>
+            <td style="padding:9px 12px;background:#f8fafc;color:#475569;border-bottom:1px solid #e2e8f0;"><strong>Company Name</strong></td>
+            <td style="padding:9px 12px;color:#0f172a;border-bottom:1px solid #e2e8f0;">${escapeHtml(cleanCompany)}</td>
+          </tr>
+          <tr>
+            <td style="padding:9px 12px;background:#f8fafc;color:#475569;border-bottom:1px solid #e2e8f0;"><strong>Country</strong></td>
+            <td style="padding:9px 12px;color:#0f172a;border-bottom:1px solid #e2e8f0;">${escapeHtml(cleanCountry)}</td>
+          </tr>
+          <tr>
+            <td style="padding:9px 12px;background:#f8fafc;color:#475569;border-bottom:1px solid #e2e8f0;"><strong>Business Roles</strong></td>
+            <td style="padding:9px 12px;color:#0f172a;border-bottom:1px solid #e2e8f0;">${escapeHtml(businessCategories.join(", "))}</td>
+          </tr>
+          <tr>
+            <td style="padding:9px 12px;background:#f8fafc;color:#475569;"><strong>Target Markets</strong></td>
+            <td style="padding:9px 12px;color:#0f172a;">${escapeHtml(selectedMarketList.join(", ") || "Global")}</td>
+          </tr>
+        </table>
+        ${productsHtml ? `
+        <div style="font-size:13px;font-weight:700;color:#062f63;margin-bottom:8px;">Registered Products (${products.length})</div>
+        <table width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #e2e8f0;border-radius:8px;font-size:12.5px;margin-bottom:18px;">
+          <tr style="background:#f8fafc;color:#475569;text-align:left;">
+            <th style="padding:8px 12px;border-bottom:1px solid #e2e8f0;">Product</th>
+            <th style="padding:8px 12px;border-bottom:1px solid #e2e8f0;">Category</th>
+            <th style="padding:8px 12px;border-bottom:1px solid #e2e8f0;">HS Code</th>
+          </tr>
+          ${productsHtml}
+        </table>` : ""}
+        <div style="background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:12px 14px;font-size:12.5px;color:#9a3412;line-height:1.5;">
+          <strong>Next Steps:</strong> Registration Submitted &rarr; Document &amp; HS Verification &rarr; Country &amp; Trade Opportunity Activation. Our desk will reach out to <strong>${escapeHtml(cleanEmail)}</strong>.
+        </div>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+    const internalMailHtml = `<!DOCTYPE html>
+<html>
+<body style="font-family:Arial,sans-serif;color:#1e293b;padding:20px;">
+  <h2 style="color:#062f63;">New Global Trade Connect Registration [${escapeHtml(referenceId)}]</h2>
+  <p><strong>Company:</strong> ${escapeHtml(cleanCompany)} (${escapeHtml(cleanCountry)})</p>
+  <p><strong>Email:</strong> ${escapeHtml(cleanEmail)} | <strong>Phone:</strong> ${escapeHtml(cleanPhone)}</p>
+  <p><strong>Categories:</strong> ${escapeHtml(businessCategories.join(", "))}</p>
+  <p><strong>Products Registered:</strong> ${products.length} | <strong>Target Markets:</strong> ${escapeHtml(selectedMarketList.join(", ") || "None specified")}</p>
+  <p><strong>Storage:</strong> ${savedToDb ? "Saved to dbo.GlobalTradeRegistrations" : "Saved to local JSONL fallback (run sql/global_trade_connect.sql to enable SQL table)"}</p>
+</body>
+</html>`;
+
+    let emailSent = false;
+    if (process.env.SMTP_USER && process.env.SMTP_PASS) {
+      try {
+        await transporter.sendMail({
+          from: `"Synergy5M Global Trade Connect" <${process.env.SMTP_USER}>`,
+          to: cleanEmail,
+          replyTo: process.env.SALES_EMAIL || process.env.SMTP_USER,
+          subject: `Thank You for Registering – Global Trade Connect [${referenceId}]`,
+          text: `Thank you for registering ${cleanCompany} on Synergy5M Global Trade Connect (Reference: ${referenceId}). Our team will review your submission and contact you back shortly.`,
+          html: vendorThankYouHtml,
+        });
+        emailSent = true;
+      } catch (mailErr) {
+        console.warn("GlobalTradeConnect vendor confirmation email failed:", mailErr.message);
+      }
+
+      dispatchEmailTasksInBackground([
+        {
+          mailOptions: {
+            from: `"Synergy5M Global Trade Connect" <${process.env.SMTP_USER}>`,
+            to: process.env.SALES_EMAIL || process.env.SMTP_USER,
+            replyTo: cleanEmail,
+            subject: `New Global Trade Connect Registration: ${cleanCompany} [${referenceId}]`,
+            html: internalMailHtml,
+          },
+        },
+      ]);
+    }
+
+    await recordDpdpConsentAudit({
+      formType: "global_trade_connect",
+      email: cleanEmail,
+      companyName: cleanCompany,
+      consentGiven: Boolean(consent.essentialConsent || bodyData.dpdpConsent),
+      consentTimestamp: bodyData.dpdpConsentAt,
+      req,
+    });
+
+    return res.status(201).json({
+      success: true,
+      referenceId,
+      savedToDb,
+      emailSent,
+      message: `Thank you for registering for Global Trade Connect! We have sent a confirmation email to ${cleanEmail} and our team will contact you back shortly.`,
+    });
+  } catch (error) {
+    console.error("Error processing GlobalTradeConnect registration:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to submit Global Trade Connect registration. Please try again.",
+    });
+  }
+});
+
+function parseJsonSafe(val, fallback) {
+  if (!val) return fallback;
+  if (typeof val === "object") return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return fallback;
+  }
+}
+
+const GTC_ALLOWED_STATUSES = [
+  "Registration Submitted",
+  "Documents Under Review",
+  "Company Verified",
+  "Rejected",
+];
+
+app.get("/api/admin/global-trade-registrations", verifyAdminToken, async (req, res) => {
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
+  const search = String(req.query.search || "").trim();
+  const statusFilter = String(req.query.status || "").trim();
+  const offset = (page - 1) * limit;
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) {
+      return res.status(503).json({ success: false, message: "Database unavailable." });
+    }
+    const tblCheck = await pool.request().query(`
+      SELECT
+        OBJECT_ID('dbo.GlobalTradeRegistrations', 'U') AS MainTid,
+        OBJECT_ID('dbo.GlobalTradeProducts', 'U') AS ProdTid,
+        OBJECT_ID('dbo.GlobalTradeCountryPreferences', 'U') AS PrefTid
+    `);
+    const meta = tblCheck.recordset?.[0] || {};
+    if (!meta.MainTid) {
+      return res.json({
+        success: true,
+        data: [],
+        tableMissing: true,
+        pagination: { totalRecords: 0, totalPages: 1, currentPage: 1, limit },
+      });
+    }
+
+    const request = pool.request();
+    request.input("Offset", sql.Int, offset);
+    request.input("Limit", sql.Int, limit);
+
+    const whereClauses = ["1=1"];
+    if (search) {
+      request.input("SearchTerm", sql.NVarChar(255), `%${search}%`);
+      whereClauses.push(
+        "(r.ReferenceId LIKE @SearchTerm OR r.CompanyLegalName LIKE @SearchTerm OR r.CountryOfRegistration LIKE @SearchTerm OR r.CompanyEmail LIKE @SearchTerm OR r.ContactNumber LIKE @SearchTerm)"
+      );
+    }
+    if (statusFilter && statusFilter !== "All") {
+      request.input("StatusFilter", sql.NVarChar(60), statusFilter);
+      whereClauses.push("r.VerificationStatus = @StatusFilter");
+    }
+
+    const prodCountExpr = meta.ProdTid
+      ? "(SELECT COUNT(*) FROM dbo.GlobalTradeProducts p WHERE p.RegistrationId = r.RegistrationId)"
+      : "0";
+    const prefCountExpr = meta.PrefTid
+      ? "(SELECT COUNT(*) FROM dbo.GlobalTradeCountryPreferences c WHERE c.RegistrationId = r.RegistrationId)"
+      : "0";
+
+    const result = await request.query(`
+      SELECT
+        r.RegistrationId, r.ReferenceId, r.CompanyLegalName, r.CountryOfRegistration,
+        r.CompanyEmail, r.ContactNumber, r.BusinessCategories, r.VerificationStatus,
+        r.CreatedAt, r.UpdatedAt,
+        ${prodCountExpr} AS ProductCount,
+        ${prefCountExpr} AS CountryCount,
+        COUNT(*) OVER() AS TotalCount
+      FROM dbo.GlobalTradeRegistrations r
+      WHERE ${whereClauses.join(" AND ")}
+      ORDER BY r.RegistrationId DESC
+      OFFSET @Offset ROWS
+      FETCH NEXT @Limit ROWS ONLY
+    `);
+
+    const rows = result.recordset || [];
+    const totalRecords = rows.length > 0 ? Number(rows[0].TotalCount) || 0 : 0;
+    const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
+
+    return res.json({
+      success: true,
+      data: rows,
+      pagination: { totalRecords, totalPages, currentPage: page, limit },
+    });
+  } catch (err) {
+    console.error("Error fetching GlobalTradeRegistrations:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load registrations." });
+  }
+});
+
+app.get("/api/admin/global-trade-registrations/:id", verifyAdminToken, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id || Number.isNaN(id) || id <= 0) {
+    return res.status(400).json({ success: false, message: "Valid registration ID is required." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) {
+      return res.status(503).json({ success: false, message: "Database unavailable." });
+    }
+
+    const tblCheck = await pool.request().query(`
+      SELECT
+        OBJECT_ID('dbo.GlobalTradeRegistrations', 'U') AS MainTid,
+        OBJECT_ID('dbo.GlobalTradeProducts', 'U') AS ProdTid,
+        OBJECT_ID('dbo.GlobalTradeCountryPreferences', 'U') AS PrefTid
+    `);
+    const meta = tblCheck.recordset?.[0] || {};
+    if (!meta.MainTid) {
+      return res.status(404).json({ success: false, message: "GlobalTradeRegistrations table not found." });
+    }
+
+    const regRes = await pool
+      .request()
+      .input("Id", sql.Int, id)
+      .query("SELECT TOP 1 * FROM dbo.GlobalTradeRegistrations WHERE RegistrationId = @Id");
+
+    const reg = regRes.recordset?.[0];
+    if (!reg) {
+      return res.status(404).json({ success: false, message: "Global Trade registration not found." });
+    }
+
+    let productRows = [];
+    if (meta.ProdTid) {
+      const prodRes = await pool
+        .request()
+        .input("Id", sql.Int, id)
+        .query("SELECT * FROM dbo.GlobalTradeProducts WHERE RegistrationId = @Id ORDER BY ProductId ASC");
+      productRows = prodRes.recordset || [];
+    }
+
+    let prefRows = [];
+    if (meta.PrefTid) {
+      const prefRes = await pool
+        .request()
+        .input("Id", sql.Int, id)
+        .query("SELECT * FROM dbo.GlobalTradeCountryPreferences WHERE RegistrationId = @Id ORDER BY PreferenceId ASC");
+      prefRows = prefRes.recordset || [];
+    }
+
+    const registration = {
+      ...reg,
+      indianCompliance: parseJsonSafe(reg.IndianComplianceJson, {}),
+      intlCompliance: parseJsonSafe(reg.IntlComplianceJson, {}),
+      commercialTerms: parseJsonSafe(reg.CommercialTermsJson, {}),
+      businessDirections: parseJsonSafe(reg.BusinessDirectionsJson, []),
+      preferredCountries: parseJsonSafe(reg.PreferredCountriesJson, []),
+      certifications: parseJsonSafe(reg.CertificationsJson, {}),
+      verificationDocs: parseJsonSafe(reg.VerificationDocsJson, {}),
+    };
+
+    const products = productRows.map((p) => ({
+      ...p,
+      specs: parseJsonSafe(p.SpecsJson, {}),
+      capacity: parseJsonSafe(p.CapacityJson, {}),
+      volumeFrequency: parseJsonSafe(p.VolumeFrequencyJson, {}),
+      attachments: parseJsonSafe(p.AttachmentsJson, []),
+    }));
+
+    return res.json({
+      success: true,
+      data: {
+        registration,
+        products,
+        countryPreferences: prefRows,
+      },
+    });
+  } catch (err) {
+    console.error("Error fetching GlobalTradeRegistration detail:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load registration details." });
+  }
+});
+
+app.patch("/api/admin/global-trade-registrations/:id/status", verifyAdminToken, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id || Number.isNaN(id) || id <= 0) {
+    return res.status(400).json({ success: false, message: "Valid registration ID is required." });
+  }
+
+  const nextStatus = String(req.body?.status || "").trim();
+  const remarks = String(req.body?.remarks || "").trim();
+  const notifyVendor = req.body?.notifyVendor !== false;
+
+  if (!GTC_ALLOWED_STATUSES.includes(nextStatus)) {
+    return res.status(400).json({
+      success: false,
+      message: `Invalid status. Allowed values: ${GTC_ALLOWED_STATUSES.join(", ")}`,
+    });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) {
+      return res.status(503).json({ success: false, message: "Database unavailable." });
+    }
+
+    const existingRes = await pool
+      .request()
+      .input("Id", sql.Int, id)
+      .query(`
+        IF OBJECT_ID('dbo.GlobalTradeRegistrations', 'U') IS NOT NULL
+          SELECT TOP 1 RegistrationId, ReferenceId, CompanyLegalName, CompanyEmail
+          FROM dbo.GlobalTradeRegistrations
+          WHERE RegistrationId = @Id
+      `);
+    const record = existingRes.recordset?.[0];
+    if (!record) {
+      return res.status(404).json({ success: false, message: "Global Trade registration not found." });
+    }
+
+    await pool
+      .request()
+      .input("Id", sql.Int, id)
+      .input("Status", sql.NVarChar(60), nextStatus)
+      .query(`
+        UPDATE dbo.GlobalTradeRegistrations
+        SET VerificationStatus = @Status,
+            UpdatedAt = SYSUTCDATETIME()
+        WHERE RegistrationId = @Id
+      `);
+
+    let emailSent = false;
+    const recipientEmail = String(record.CompanyEmail || "").trim().toLowerCase();
+    if (
+      notifyVendor &&
+      recipientEmail &&
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail) &&
+      process.env.SMTP_USER &&
+      process.env.SMTP_PASS
+    ) {
+      const badgeColor =
+        nextStatus === "Company Verified"
+          ? "#059669"
+          : nextStatus === "Documents Under Review"
+            ? "#d97706"
+            : nextStatus === "Rejected"
+              ? "#dc2626"
+              : "#062f63";
+      const safeRemarks = remarks ? escapeHtml(remarks).replace(/\r?\n/g, "<br/>") : "";
+
+      const statusHtml = `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:0;background:#f8fafc;font-family:'Segoe UI',Arial,sans-serif;color:#1e293b;">
+  <table width="100%" cellspacing="0" cellpadding="0" style="padding:24px 12px;background:#f8fafc;">
+    <tr>
+      <td align="center">
+        <table width="620" cellspacing="0" cellpadding="0" style="max-width:620px;width:100%;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+          <tr>
+            <td style="background:linear-gradient(135deg,#062f63 0%,#0e7c86 100%);padding:20px 26px;border-bottom:4px solid #f45b18;color:#ffffff;">
+              <div style="font-size:11px;font-weight:700;color:#99f6e4;letter-spacing:0.08em;text-transform:uppercase;">
+                Synergy5M Global Trade Connect &bull; Ref ${escapeHtml(record.ReferenceId)}
+              </div>
+              <h2 style="margin:6px 0 0;font-size:19px;">Verification Status Update</h2>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:24px 26px;">
+              <p style="margin:0 0 14px;font-size:14.5px;color:#0f172a;">
+                Dear Team at <strong>${escapeHtml(record.CompanyLegalName)}</strong>,
+              </p>
+              <p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#334155;">
+                Your Global Trade Connect registration status has been updated to:
+              </p>
+              <div style="display:inline-block;padding:8px 16px;border-radius:999px;background:${badgeColor};color:#ffffff;font-weight:700;font-size:13px;margin-bottom:16px;">
+                ${escapeHtml(nextStatus)}
+              </div>
+              ${
+                safeRemarks
+                  ? `<div style="background:#f8fafc;border-left:4px solid #0e7c86;border-radius:6px;padding:12px 14px;font-size:13.5px;line-height:1.6;color:#334155;margin-bottom:16px;"><strong>Review Notes:</strong><br/>${safeRemarks}</div>`
+                  : ""
+              }
+              <p style="margin:0;font-size:13px;color:#475569;line-height:1.6;">
+                Best regards,<br/>
+                <strong style="color:#062f63;">Synergy5M Global Trade Desk</strong><br/>
+                <a href="mailto:${escapeHtml(process.env.SALES_EMAIL || "sales@synergy5m.com")}" style="color:#0e7c86;text-decoration:none;">${escapeHtml(process.env.SALES_EMAIL || "sales@synergy5m.com")}</a>
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+      try {
+        await transporter.sendMail({
+          from: `"Synergy5M Global Trade Connect" <${process.env.SMTP_USER}>`,
+          to: recipientEmail,
+          replyTo: process.env.SALES_EMAIL || process.env.SMTP_USER,
+          subject: `Global Trade Connect Status: ${nextStatus} [${record.ReferenceId}]`,
+          html: statusHtml,
+        });
+        emailSent = true;
+      } catch (mailErr) {
+        console.warn("GlobalTradeConnect status email failed:", mailErr.message);
+      }
+    }
+
+    return res.json({
+      success: true,
+      status: nextStatus,
+      emailSent,
+      message: `Status updated to "${nextStatus}"${emailSent ? ` and vendor notified at ${recipientEmail}.` : "."}`,
+    });
+  } catch (err) {
+    console.error("Error updating GlobalTradeRegistration status:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to update verification status." });
+  }
+});
+
+app.post("/api/admin/global-trade-registrations/:id/reply", verifyAdminToken, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id || Number.isNaN(id) || id <= 0) {
+    return res.status(400).json({ success: false, message: "Valid registration ID is required." });
+  }
+
+  const cleanSubject = String(req.body?.subject || "").trim();
+  const cleanMessage = String(req.body?.message || "").trim();
+  const markVerified = req.body?.markVerified === true;
+
+  if (!cleanSubject || !cleanMessage) {
+    return res.status(400).json({ success: false, message: "Email subject and message body are required." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) {
+      return res.status(503).json({ success: false, message: "Database unavailable." });
+    }
+
+    const dbRes = await pool
+      .request()
+      .input("Id", sql.Int, id)
+      .query(`
+        IF OBJECT_ID('dbo.GlobalTradeRegistrations', 'U') IS NOT NULL
+          SELECT TOP 1 RegistrationId, ReferenceId, CompanyLegalName, CountryOfRegistration, CompanyEmail, VerificationStatus
+          FROM dbo.GlobalTradeRegistrations
+          WHERE RegistrationId = @Id
+      `);
+    const record = dbRes.recordset?.[0];
+    if (!record) {
+      return res.status(404).json({ success: false, message: "Global Trade registration not found." });
+    }
+
+    const recipientEmail = String(record.CompanyEmail || "").trim().toLowerCase();
+    if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+      return res.status(400).json({ success: false, message: "Valid vendor email address not found." });
+    }
+
+    if (markVerified) {
+      await pool
+        .request()
+        .input("Id", sql.Int, id)
+        .query(`
+          UPDATE dbo.GlobalTradeRegistrations
+          SET VerificationStatus = 'Company Verified', UpdatedAt = SYSUTCDATETIME()
+          WHERE RegistrationId = @Id
+        `);
+    }
+
+    const safeParagraphs = escapeHtml(cleanMessage).replace(/\r?\n/g, "<br/>");
+    const replyHtml = `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:0;background:#f8fafc;font-family:'Segoe UI',Arial,sans-serif;color:#1e293b;">
+  <table width="100%" cellspacing="0" cellpadding="0" style="padding:24px 12px;background:#f8fafc;">
+    <tr>
+      <td align="center">
+        <table width="620" cellspacing="0" cellpadding="0" style="max-width:620px;width:100%;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+          <tr>
+            <td style="background:linear-gradient(135deg,#062f63 0%,#0e7c86 100%);padding:20px 26px;border-bottom:4px solid #f45b18;color:#ffffff;">
+              <div style="font-size:11px;font-weight:700;color:#99f6e4;text-transform:uppercase;letter-spacing:0.08em;">
+                Synergy5M Global Trade Connect &bull; Ref ${escapeHtml(record.ReferenceId)}
+              </div>
+              <h2 style="margin:6px 0 0;font-size:19px;">${escapeHtml(cleanSubject)}</h2>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:24px 26px;">
+              <p style="margin:0 0 12px;font-size:14.5px;color:#0f172a;">
+                Dear Team at <strong>${escapeHtml(record.CompanyLegalName)}</strong> (${escapeHtml(record.CountryOfRegistration || "")}),
+              </p>
+              <div style="background:#f8fafc;border-left:4px solid #0e7c86;border-radius:6px;padding:14px 16px;font-size:14px;line-height:1.65;color:#334155;margin-bottom:18px;">
+                ${safeParagraphs}
+              </div>
+              <p style="margin:0;font-size:13px;color:#475569;line-height:1.6;">
+                Best regards,<br/>
+                <strong style="color:#062f63;">Synergy5M Global Trade Desk</strong><br/>
+                <a href="mailto:${escapeHtml(process.env.SALES_EMAIL || "sales@synergy5m.com")}" style="color:#0e7c86;text-decoration:none;">${escapeHtml(process.env.SALES_EMAIL || "sales@synergy5m.com")}</a>
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+    await transporter.sendMail({
+      from: `"Synergy5M Global Trade Connect" <${process.env.SMTP_USER || "sales@synergy5m.com"}>`,
+      to: recipientEmail,
+      replyTo: process.env.SALES_EMAIL || "sales@synergy5m.com",
+      subject: cleanSubject,
+      html: replyHtml,
+    });
+
+    return res.json({
+      success: true,
+      verificationStatus: markVerified ? "Company Verified" : record.VerificationStatus,
+      message: `Email sent successfully to ${recipientEmail}${markVerified ? " and company marked Verified." : "."}`,
+    });
+  } catch (err) {
+    console.error("Error replying to GlobalTradeRegistration:", err.message);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to send reply email. Please verify SMTP configuration.",
+    });
+  }
+});
+
+app.delete("/api/admin/global-trade-registrations/:id", verifyAdminToken, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id || Number.isNaN(id) || id <= 0) {
+    return res.status(400).json({ success: false, message: "Valid registration ID is required." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) {
+      return res.status(503).json({ success: false, message: "Database unavailable." });
+    }
+
+    const tblCheck = await pool.request().query(`
+      SELECT
+        OBJECT_ID('dbo.GlobalTradeRegistrations', 'U') AS MainTid,
+        OBJECT_ID('dbo.GlobalTradeProducts', 'U') AS ProdTid,
+        OBJECT_ID('dbo.GlobalTradeCountryPreferences', 'U') AS PrefTid
+    `);
+    const meta = tblCheck.recordset?.[0] || {};
+    if (!meta.MainTid) {
+      return res.status(404).json({ success: false, message: "GlobalTradeRegistrations table not found." });
+    }
+
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+    try {
+      if (meta.ProdTid) {
+        await new sql.Request(transaction)
+          .input("Id", sql.Int, id)
+          .query("DELETE FROM dbo.GlobalTradeProducts WHERE RegistrationId = @Id");
+      }
+      if (meta.PrefTid) {
+        await new sql.Request(transaction)
+          .input("Id", sql.Int, id)
+          .query("DELETE FROM dbo.GlobalTradeCountryPreferences WHERE RegistrationId = @Id");
+      }
+      const delRes = await new sql.Request(transaction)
+        .input("Id", sql.Int, id)
+        .query("DELETE FROM dbo.GlobalTradeRegistrations WHERE RegistrationId = @Id; SELECT @@ROWCOUNT AS Affected;");
+      await transaction.commit();
+
+      const affected = delRes.recordset?.[0]?.Affected || 0;
+      if (!affected) {
+        return res.status(404).json({ success: false, message: "Global Trade registration not found." });
+      }
+      return res.json({ success: true, message: "Global Trade registration deleted successfully." });
+    } catch (txErr) {
+      await transaction.rollback().catch(() => {});
+      throw txErr;
+    }
+  } catch (err) {
+    console.error("Error deleting GlobalTradeRegistration:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to delete registration." });
   }
 });
 
@@ -2605,11 +3629,17 @@ app.get("/api/admin/enquiries", verifyAdminToken, async (req, res) => {
         }
       }
 
+      const logoColRes = await pool
+        .request()
+        .query("SELECT COL_LENGTH('dbo.TrialRequests', 'CompanyLogo') AS LogoColLen");
+      const hasLogoCol = Boolean(logoColRes.recordset?.[0]?.LogoColLen);
+
       query = `
         SELECT 
           Id, CompanyName, ContactPerson, MobileNo, Email,
           Address, GstNo, NumberOfUsers, SubscriptionPlan,
           TrialStartDate, TrialEndDate, TrialStatus, Remarks, CreatedAt,
+          ${hasLogoCol ? "CompanyLogo," : "CAST(NULL AS NVARCHAR(MAX)) AS CompanyLogo,"}
           COUNT(*) OVER() AS TotalCount
         FROM [dbo].[TrialRequests]
         WHERE ${whereClauses.join(" AND ")}
@@ -2703,6 +3733,7 @@ app.get("/api/admin/dashboard-stats", verifyAdminToken, async (req, res) => {
       collectiveRows,
       vendorRows,
       emailRows,
+      globalTradeRows,
       monthlyRows,
     ] = await Promise.all([
       safeQuery(`
@@ -2761,6 +3792,16 @@ app.get("/api/admin/dashboard-stats", verifyAdminToken, async (req, res) => {
           FROM [dbo].[Email_Dispatch_Logs]
       `),
       safeQuery(`
+        IF OBJECT_ID('dbo.GlobalTradeRegistrations', 'U') IS NOT NULL
+          SELECT
+            COUNT(*) AS Total,
+            SUM(CASE WHEN VerificationStatus = 'Company Verified' THEN 1 ELSE 0 END) AS Verified,
+            SUM(CASE WHEN VerificationStatus = 'Documents Under Review' THEN 1 ELSE 0 END) AS UnderReview,
+            SUM(CASE WHEN VerificationStatus = 'Rejected' THEN 1 ELSE 0 END) AS Rejected,
+            SUM(CASE WHEN VerificationStatus IS NULL OR VerificationStatus = '' OR VerificationStatus = 'Registration Submitted' THEN 1 ELSE 0 END) AS Submitted
+          FROM [dbo].[GlobalTradeRegistrations]
+      `),
+      safeQuery(`
         SELECT SourceKey, MonthKey, COUNT(*) AS Cnt
         FROM (
           SELECT 'erp' AS SourceKey, CONVERT(VARCHAR(7), CreatedAt, 120) AS MonthKey
@@ -2790,6 +3831,7 @@ app.get("/api/admin/dashboard-stats", verifyAdminToken, async (req, res) => {
     const c = collectiveRows[0] || {};
     const v = vendorRows[0] || {};
     const em = emailRows[0] || {};
+    const gtc = globalTradeRows[0] || {};
 
     const subscriptionPlans = subscriptionRows.map((row) => ({
       plan: row.SelectedPlan || "Other",
@@ -2860,6 +3902,13 @@ app.get("/api/admin/dashboard-stats", verifyAdminToken, async (req, res) => {
           emailBatches: Number(em.Batches) || 0,
           emailsSent: Number(em.TotalSent) || 0,
           emailsFailed: Number(em.TotalFailed) || 0,
+        },
+        globalTrade: {
+          total: Number(gtc.Total) || 0,
+          verified: Number(gtc.Verified) || 0,
+          underReview: Number(gtc.UnderReview) || 0,
+          rejected: Number(gtc.Rejected) || 0,
+          submitted: Number(gtc.Submitted) || 0,
         },
         monthlyTrend: months,
       },
@@ -3090,8 +4139,6 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
   }
 
   const generatedPassword = generatePassword(10);
-  const saltRounds = 10;
-  const hashedPassword = await bcrypt.hash(generatedPassword, saltRounds);
   const isErp = type === "erp";
 
   const portalUrl = isErp
@@ -3104,6 +4151,8 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
     // 1. Fetch dynamic role and trial duration details
     let dynamicUserRole = isErp ? "erp" : "buying-selling";
     let trialDays = 30; // Default fallback days
+    let trialCompanyLogo = null;
+    let hrmHasLogoCol = false;
 
     if (!isErp) {
       const catResult = await pool.request()
@@ -3114,10 +4163,22 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
         dynamicUserRole = catResult.recordset[0].Category.trim();
       }
     } else {
-      // Fetch SubscriptionPlan from TrialRequests to extract number of days
+      const colCheckRes = await pool.request().query(`
+        SELECT
+          COL_LENGTH('dbo.TrialRequests', 'CompanyLogo') AS TrialLogoCol,
+          COL_LENGTH('dbo.HRM_UserTbl', 'CompanyLogo') AS HrmLogoCol
+      `);
+      const trialHasLogoCol = Boolean(colCheckRes.recordset?.[0]?.TrialLogoCol);
+      hrmHasLogoCol = Boolean(colCheckRes.recordset?.[0]?.HrmLogoCol);
+
+      // Fetch SubscriptionPlan (and optional white-label CompanyLogo) from TrialRequests
       const trialResult = await pool.request()
         .input("Id", sql.Int, id)
-        .query("SELECT [SubscriptionPlan] FROM [dbo].[TrialRequests] WHERE [Id] = @Id");
+        .query(
+          trialHasLogoCol
+            ? "SELECT [SubscriptionPlan], [CompanyLogo] FROM [dbo].[TrialRequests] WHERE [Id] = @Id"
+            : "SELECT [SubscriptionPlan] FROM [dbo].[TrialRequests] WHERE [Id] = @Id"
+        );
 
       if (trialResult.recordset.length > 0) {
         const row = trialResult.recordset[0];
@@ -3125,6 +4186,9 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
         const match = String(trialString).match(/\d+/);
         if (match) {
           trialDays = parseInt(match[0], 10);
+        }
+        if (trialHasLogoCol && row.CompanyLogo) {
+          trialCompanyLogo = row.CompanyLogo;
         }
       }
     }
@@ -3143,6 +4207,9 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
 
     try {
       // 2. Insert into HRM_UserTbl using dynamic trial days and calculated end date
+      const logoColSql = isErp && hrmHasLogoCol ? ", [CompanyLogo]" : "";
+      const logoValSql = isErp && hrmHasLogoCol ? ", @CompanyLogo" : "";
+
       const insertUserSql = `
         INSERT INTO [dbo].[HRM_UserTbl] (
           [username], [password], [AdminApprove], [StartDate],
@@ -3150,7 +4217,7 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
           [DEPUTY_SUPERADMIN], [ADMIN], [DEPUTY_ADMIN], [USER], [UserRole],
           [MaterialManagement], [SalesAndMarketing], [HRAndAdmin], [AccountAndFinance],
           [Masters], [Dashboard], [ProductionAndQuality], [External_buyer_seller],
-          [Emp_Code], [Power_Of_Authority], [NewAssignModule], [NOT_APPLICABLE], [IsActive]
+          [Emp_Code], [Power_Of_Authority], [NewAssignModule], [NOT_APPLICABLE], [IsActive]${logoColSql}
         ) 
         OUTPUT INSERTED.id
         VALUES (
@@ -3160,18 +4227,23 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
           0, 0, 0, 0,
           0, 1, 0, ${!isErp ? 1 : 0},
           'EMP' + RIGHT('0000' + CAST(ABS(CHECKSUM(NEWID())) % 10000 AS VARCHAR(10)), 4), 
-          'User', 0, 0, 1
+          'User', 0, 0, 1${logoValSql}
         );
       `;
 
-      const userResult = await transaction.request()
+      const userReq = transaction.request()
         .input("Username", sql.NVarChar(150), email.trim().toLowerCase())
-        .input("Password", sql.NVarChar(255), hashedPassword)
+        .input("Password", sql.NVarChar(20), generatedPassword)
         .input("UserRole", sql.NVarChar(50), dynamicUserRole)
         // Buying-selling users have no trial period -> NoOfDays = NULL
         // (DATEADD(day, NULL, GETDATE()) also returns NULL, so EndDate = NULL)
-        .input("NoOfDays", sql.Int, isErp ? trialDays : null)
-        .query(insertUserSql);
+        .input("NoOfDays", sql.Int, isErp ? trialDays : null);
+
+      if (isErp && hrmHasLogoCol) {
+        userReq.input("CompanyLogo", sql.NVarChar(sql.MAX), trialCompanyLogo || null);
+      }
+
+      const userResult = await userReq.query(insertUserSql);
 
       const newUserId = userResult.recordset[0]?.id;
       if (!newUserId) {
@@ -3295,6 +4367,57 @@ app.post("/api/admin/approve", verifyAdminToken, async (req, res) => {
   } catch (error) {
     console.error("Approve endpoint error:", error);
     return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Public endpoint for approved ERP tenants/portals to fetch white-label Company Logo after login
+app.get("/api/erp/company-branding", publicFormLimiter, async (req, res) => {
+  const cleanUser = String(req.query.username || req.query.email || "").trim().toLowerCase();
+  if (!cleanUser) {
+    return res.status(400).json({ success: false, message: "Username or email is required." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) {
+      return res.status(503).json({ success: false, message: "Database unavailable." });
+    }
+
+    const colRes = await pool.request().query(`
+      SELECT
+        COL_LENGTH('dbo.HRM_UserTbl', 'CompanyLogo') AS HrmLogoCol,
+        COL_LENGTH('dbo.TrialRequests', 'CompanyLogo') AS TrialLogoCol
+    `);
+    const hrmHasLogo = Boolean(colRes.recordset?.[0]?.HrmLogoCol);
+    const trialHasLogo = Boolean(colRes.recordset?.[0]?.TrialLogoCol);
+
+    const hrmQuery = hrmHasLogo
+      ? `SELECT TOP 1 username, CompanyLogo FROM [dbo].[HRM_UserTbl] WHERE LOWER(LTRIM(RTRIM(username))) = @Username AND IsActive = 1`
+      : `SELECT TOP 1 username, CAST(NULL AS NVARCHAR(MAX)) AS CompanyLogo FROM [dbo].[HRM_UserTbl] WHERE LOWER(LTRIM(RTRIM(username))) = @Username AND IsActive = 1`;
+
+    const trialQuery = trialHasLogo
+      ? `SELECT TOP 1 CompanyName, CompanyLogo FROM [dbo].[TrialRequests] WHERE LOWER(LTRIM(RTRIM(Email))) = @Username AND TrialStatus = 'Approved' ORDER BY Id DESC`
+      : `SELECT TOP 1 CompanyName, CAST(NULL AS NVARCHAR(MAX)) AS CompanyLogo FROM [dbo].[TrialRequests] WHERE LOWER(LTRIM(RTRIM(Email))) = @Username AND TrialStatus = 'Approved' ORDER BY Id DESC`;
+
+    const [hrmRes, trialRes] = await Promise.all([
+      pool.request().input("Username", sql.NVarChar(150), cleanUser).query(hrmQuery),
+      pool.request().input("Username", sql.NVarChar(150), cleanUser).query(trialQuery),
+    ]);
+
+    const hrmRow = hrmRes.recordset?.[0];
+    const trialRow = trialRes.recordset?.[0];
+    const companyLogo = (hrmRow && hrmRow.CompanyLogo) || (trialRow && trialRow.CompanyLogo) || null;
+    const companyName = (trialRow && trialRow.CompanyName) || null;
+
+    return res.json({
+      success: true,
+      username: cleanUser,
+      companyName,
+      companyLogo,
+    });
+  } catch (err) {
+    console.warn("ERP company branding lookup error:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load company branding." });
   }
 });
 

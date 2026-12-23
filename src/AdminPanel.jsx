@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from "react";
 import AdminLayout from "./components/AdminLayout";
 import AdminDashboardOverview from "./components/AdminDashboardOverview";
 import SubscriptionInquiriesPanel from "./components/SubscriptionInquiriesPanel";
+import GlobalTradeConnectPanel from "./components/GlobalTradeConnectPanel";
 import AdminLogin2FA from "./components/AdminLogin2FA";
 
 /* --- SVG Icons --- */
@@ -54,7 +55,10 @@ export default function AdminPanel() {
   const [activeTab, setActiveTab] = useState(() => {
     try {
       const tabParam = new URLSearchParams(window.location.search).get("tab");
-      return tabParam === "erp" || tabParam === "buyingselling" || tabParam === "subscription"
+      return tabParam === "erp" ||
+        tabParam === "buyingselling" ||
+        tabParam === "subscription" ||
+        tabParam === "globaltrade"
         ? tabParam
         : "dashboard";
     } catch {
@@ -87,6 +91,8 @@ export default function AdminPanel() {
   const handleLogout = useCallback(() => {
     localStorage.removeItem("admin_logged_in");
     localStorage.removeItem("admin_token");
+    localStorage.removeItem("erp_company_logo");
+    localStorage.removeItem("erp_company_name");
     setIsAuthenticated(false);
     setDataList([]);
   }, []);
@@ -363,6 +369,23 @@ export default function AdminPanel() {
       >
         Subscription Plans
       </button>
+      <button
+        type="button"
+        onClick={() => setActiveTab("globaltrade")}
+        style={{
+          border: "none",
+          padding: "7px 14px",
+          borderRadius: "7px",
+          cursor: "pointer",
+          fontSize: "12.5px",
+          fontWeight: 600,
+          background: activeTab === "globaltrade" ? "#ffffff" : "transparent",
+          color: activeTab === "globaltrade" ? "#0f2a47" : "#5b6570",
+          boxShadow: activeTab === "globaltrade" ? "0 1px 3px rgba(20,24,28,0.08)" : "none",
+        }}
+      >
+        Global Trade Connect
+      </button>
     </div>
   );
 
@@ -373,7 +396,9 @@ export default function AdminPanel() {
         ? { title: "ERP Trial Requests", subtitle: "Review, GST-validate, and approve SYN ERP 10 trial accounts" }
         : activeTab === "subscription"
           ? { title: "Subscription Plan Inquiries", subtitle: "View and delete SYN ERP 10 commercial model & costing inquiries" }
-          : { title: "Buying & Selling Enquiries", subtitle: "Manage Business Connect buyer & seller registrations" };
+          : activeTab === "globaltrade"
+            ? { title: "Global Trade Connect", subtitle: "Review vendor profiles, HS codes, FTA target markets, documents & verification status" }
+            : { title: "Buying & Selling Enquiries", subtitle: "Manage Business Connect buyer & seller registrations" };
 
   return (
     <>
@@ -397,6 +422,11 @@ export default function AdminPanel() {
           <SubscriptionInquiriesPanel
             onUnauthorized={handleLogout}
             onDeleted={fetchDashboardStats}
+          />
+        ) : activeTab === "globaltrade" ? (
+          <GlobalTradeConnectPanel
+            onUnauthorized={handleLogout}
+            onUpdated={fetchDashboardStats}
           />
         ) : (
           <div>
@@ -589,7 +619,24 @@ export default function AdminPanel() {
                                 </span>
                               </td>
                               <td style={styles.td}>
-                                <strong style={{ color: "#14181C" }}>{row.CompanyName}</strong>
+                                <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                                  {row.CompanyLogo && (
+                                    <img
+                                      src={row.CompanyLogo}
+                                      alt={`${row.CompanyName || "Company"} logo`}
+                                      style={{
+                                        width: "30px",
+                                        height: "30px",
+                                        borderRadius: "6px",
+                                        objectFit: "contain",
+                                        border: "1px solid #E4E7E9",
+                                        background: "#FFFFFF",
+                                        flexShrink: 0,
+                                      }}
+                                    />
+                                  )}
+                                  <strong style={{ color: "#14181C" }}>{row.CompanyName}</strong>
+                                </div>
                               </td>
                               <td style={styles.td}>
                                 <div style={styles.gstCell}>

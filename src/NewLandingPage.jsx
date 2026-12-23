@@ -32,6 +32,8 @@ import ErpEngagementModels, { ERP_ENGAGEMENT_MODELS } from "./components/ErpEnga
 import ProductsOpenForEnquiries from "./ProductsOpenForEnquiries";
 import { DpdpConsentField, DpdpLegalModal } from "./components/DpdpCompliance";
 import CollectiveBuyShowcase from "./CollectiveBuyShowcase";
+import GlobalTradeConnectSection from "./components/GlobalTradeConnectSection";
+import GlobalTradeConnectModal from "./components/GlobalTradeConnectModal";
 import logo from "./synlogo.png";
 import sd1 from "./assets/sale1.png"
 import sd2 from "./assets/sales2.png"
@@ -1675,7 +1677,12 @@ function NewLandingPage() {
     setMobileOpen(false);
   };
 
-  const closeModal = () => setModal(null);
+  const closeModal = () => {
+    setModal(null);
+    setTrialLogoPreview("");
+    setTrialLogoName("");
+    setTrialLogoFile(null);
+  };
 
   const submitForm = async (e, formType) => {
     e.preventDefault();
@@ -1768,6 +1775,12 @@ function NewLandingPage() {
       endpoint = "/api/demo-request";
     } else if (formType === "trial") {
       endpoint = "/api/trial-request";
+      isMultipart = true;
+      if (trialLogoFile) {
+        formData.set("companyLogo", trialLogoFile);
+      } else {
+        formData.delete("companyLogo");
+      }
     } else if (formType === "subscription") {
       endpoint = "/api/subscription-inquiry";
     }
@@ -1839,6 +1852,32 @@ function NewLandingPage() {
     new Date().toISOString().split("T")[0],
   );
   const [trialPlan, setTrialPlan] = useState("7 Days Trial");
+  const [trialLogoFile, setTrialLogoFile] = useState(null);
+  const [trialLogoPreview, setTrialLogoPreview] = useState("");
+  const [trialLogoName, setTrialLogoName] = useState("");
+
+  const handleTrialLogoChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const allowedTypes = ["image/png", "image/jpeg", "image/webp"];
+    if (!allowedTypes.includes(file.type)) {
+      showFormAlert("warning", "Invalid Logo Format", "Please upload a PNG, JPG, or WEBP image.");
+      e.target.value = "";
+      return;
+    }
+    if (file.size > 1024 * 1024) {
+      showFormAlert("warning", "File Too Large", "Company logo must be 1 MB or smaller.");
+      e.target.value = "";
+      return;
+    }
+    setTrialLogoFile(file);
+    setTrialLogoName(file.name);
+    if (typeof FileReader !== "undefined") {
+      const reader = new FileReader();
+      reader.onload = () => setTrialLogoPreview(typeof reader.result === "string" ? reader.result : "");
+      reader.readAsDataURL(file);
+    }
+  };
 
   const getTrialEndDate = (startDate, plan) => {
     if (!startDate) return "";
@@ -1923,6 +1962,9 @@ function NewLandingPage() {
               <button className="nav-link" onClick={() => scrollTo("consulting")}>
                 CONSULTING
               </button>
+              <button className="nav-link" onClick={() => scrollTo("global-trade-connect")}>
+                GLOBAL TRADE
+              </button>
 
 
 
@@ -1963,13 +2005,14 @@ function NewLandingPage() {
 
             <div className="hero-headline-group">
               <h1 className="hero-title-main">One Partner.</h1>
-              <div className="text-danger h2">Four Powerful Solutions.</div>
+              <div className="text-danger h2">Five Powerful Solutions.</div>
               <div className="hero-title-sub">Unlimited Possibilities.</div>
             </div>
             <p className="hero-desc">
               Transforming businesses through <strong>Intelligent ERP Solutions</strong>,
-              <strong> Collective Buying & Selling</strong>, and{" "}
-              <strong>Strategic Management Consulting</strong> to drive growth,
+              <strong> Collective Buying &amp; Selling</strong>,{" "}
+              <strong>Strategic Management Consulting</strong>, and{" "}
+              <strong>Global Trade Connect</strong> to drive growth,
               efficiency, and stronger business connections.
             </p>
             {/* Responsive Vendor Badge Container */}
@@ -2344,7 +2387,8 @@ function NewLandingPage() {
           </div>
         </section>
 
-
+        {/* SECTION 05: GLOBAL TRADE CONNECT */}
+        <GlobalTradeConnectSection onOpenRegistration={() => setModal("globalTrade")} />
 
         <section id="about" className="advantage section-wrap">
           <div>
@@ -2480,6 +2524,9 @@ function NewLandingPage() {
             <button onClick={() => scrollTo("erp")}>SYN ERP 10 Software</button>
             <button onClick={() => scrollTo("connect")}>
               Indenting & Connect
+            </button>
+            <button onClick={() => scrollTo("global-trade-connect")}>
+              Global Trade Connect
             </button>
           </div>
           <div>
@@ -2792,6 +2839,47 @@ function NewLandingPage() {
                     value={getTrialEndDate(trialStartDate, trialPlan)}
                     className="readonly-input"
                   />
+                </Field>
+              </div>
+
+              <div className="span-two">
+                <Field label="Company Logo (White-Label Branding)">
+                  <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+                    <input
+                      type="file"
+                      name="companyLogo"
+                      accept=".png,.jpg,.jpeg,.webp"
+                      onChange={handleTrialLogoChange}
+                      style={{ flex: "1 1 200px" }}
+                    />
+                    {trialLogoPreview && (
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", padding: "4px 8px", border: "1px solid #d5dee9", borderRadius: "6px", background: "#f8fafc" }}>
+                        <img
+                          src={trialLogoPreview}
+                          alt="Company logo preview"
+                          style={{ width: "36px", height: "36px", objectFit: "contain", borderRadius: "4px", background: "#fff" }}
+                        />
+                        <span style={{ fontSize: "12px", color: "#334155", maxWidth: "140px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {trialLogoName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTrialLogoFile(null);
+                            setTrialLogoPreview("");
+                            setTrialLogoName("");
+                          }}
+                          style={{ border: "none", background: "transparent", color: "#b91c1c", cursor: "pointer", fontSize: "12px", fontWeight: 700 }}
+                          aria-label="Remove company logo"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <small style={{ color: "#64748b", fontSize: "11.5px" }}>
+                    PNG, JPG or WEBP (max 1 MB). Shown in your ERP workspace after login.
+                  </small>
                 </Field>
               </div>
 
@@ -3128,6 +3216,13 @@ function NewLandingPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {modal === "globalTrade" && (
+        <GlobalTradeConnectModal
+          onClose={closeModal}
+          onOpenLegal={(tab) => setLegalModalTab(tab)}
+        />
       )}
 
       <DpdpLegalModal
