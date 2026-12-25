@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { useNavigate } from "react-router-dom";
 import Swal from "sweetalert2";
 import {
   Eye,
@@ -54,6 +55,7 @@ function getStatusBadgeStyle(status) {
  * Verification Status workflow, Email Reply, and Delete panel for Global Trade Connect.
  */
 export default function GlobalTradeConnectPanel({ onUnauthorized, onUpdated }) {
+  const navigate = useNavigate();
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
   const [tableMissing, setTableMissing] = useState(false);
@@ -141,13 +143,11 @@ export default function GlobalTradeConnectPanel({ onUnauthorized, onUpdated }) {
     setNotifyVendor(true);
     setMarkVerifiedOnReply(false);
     setReplySubject(
-      `Global Trade Connect – ${row.CompanyLegalName || "Vendor Verification"} [${
-        row.ReferenceId || `#${row.RegistrationId}`
+      `Global Trade Connect – ${row.CompanyLegalName || "Vendor Verification"} [${row.ReferenceId || `#${row.RegistrationId}`
       }]`
     );
     setReplyMessage(
-      `Thank you for registering ${row.CompanyLegalName || "your company"} on Synergy5M Global Trade Connect (${
-        row.ReferenceId || ""
+      `Thank you for registering ${row.CompanyLegalName || "your company"} on Synergy5M Global Trade Connect (${row.ReferenceId || ""
       }).\n\nOur international trade desk has reviewed your product portfolio and target FTA markets. Please find our update below.`
     );
 
@@ -204,12 +204,12 @@ export default function GlobalTradeConnectPanel({ onUnauthorized, onUpdated }) {
         setDetail((prev) =>
           prev
             ? {
-                ...prev,
-                registration: {
-                  ...prev.registration,
-                  VerificationStatus: nextStatus,
-                },
-              }
+              ...prev,
+              registration: {
+                ...prev.registration,
+                VerificationStatus: nextStatus,
+              },
+            }
             : null
         );
         setRows((prev) =>
@@ -289,12 +289,12 @@ export default function GlobalTradeConnectPanel({ onUnauthorized, onUpdated }) {
           setDetail((prev) =>
             prev
               ? {
-                  ...prev,
-                  registration: {
-                    ...prev.registration,
-                    VerificationStatus: "Company Verified",
-                  },
-                }
+                ...prev,
+                registration: {
+                  ...prev.registration,
+                  VerificationStatus: "Company Verified",
+                },
+              }
               : null
           );
           setRows((prev) =>
@@ -335,9 +335,8 @@ export default function GlobalTradeConnectPanel({ onUnauthorized, onUpdated }) {
   const handleDelete = async (row) => {
     const confirmed = await confirmDelete({
       title: "Delete Global Trade Registration?",
-      text: `This will permanently remove ${row.CompanyLegalName} (${
-        row.ReferenceId || `#${row.RegistrationId}`
-      }) along with its registered products and target market preferences.`,
+      text: `This will permanently remove ${row.CompanyLegalName} (${row.ReferenceId || `#${row.RegistrationId}`
+        }) along with its registered products and target market preferences.`,
       confirmButtonText: "Yes, Delete",
     });
     if (!confirmed) return;
@@ -639,6 +638,30 @@ export default function GlobalTradeConnectPanel({ onUnauthorized, onUpdated }) {
                       <tr key={row.RegistrationId} style={{ borderBottom: "1px solid #f1f5f9" }}>
                         <td style={tdStyle}>
                           <div style={{ display: "inline-flex", gap: "6px" }}>
+                            {/* <button
+                              type="button"
+                              onClick={() =>
+                                navigate(
+                                  `/admin/global-trade-connect/${row.RegistrationId}/send-product-details`
+                                )
+                              }
+                              title={`Send Enquiry / Product Details for ${row.ReferenceId || row.CompanyLegalName}`}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "4px",
+                                padding: "6px 10px",
+                                borderRadius: "6px",
+                                border: "none",
+                                background: "#f45b18",
+                                color: "#ffffff",
+                                fontSize: "12px",
+                                fontWeight: 600,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <Send size={13} /> Send Enquiry
+                            </button> */}
                             <button
                               type="button"
                               onClick={() => openDetailModal(row)}
@@ -732,10 +755,10 @@ export default function GlobalTradeConnectPanel({ onUnauthorized, onUpdated }) {
                         <td style={tdStyle}>
                           {row.CreatedAt
                             ? new Date(row.CreatedAt).toLocaleDateString("en-IN", {
-                                day: "2-digit",
-                                month: "short",
-                                year: "numeric",
-                              })
+                              day: "2-digit",
+                              month: "short",
+                              year: "numeric",
+                            })
                             : "-"}
                         </td>
                       </tr>
@@ -979,11 +1002,11 @@ export default function GlobalTradeConnectPanel({ onUnauthorized, onUpdated }) {
                     value={
                       reg.CountryOfRegistration === "India"
                         ? [
-                            indianCompliance.gstin ? `GSTIN: ${indianCompliance.gstin}` : null,
-                            indianCompliance.iec ? `IEC: ${indianCompliance.iec}` : null,
-                          ]
-                            .filter(Boolean)
-                            .join(" | ") || "-"
+                          indianCompliance.gstin ? `GSTIN: ${indianCompliance.gstin}` : null,
+                          indianCompliance.iec ? `IEC: ${indianCompliance.iec}` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" | ") || "-"
                         : intlCompliance.taxId || "-"
                     }
                   />
@@ -1285,10 +1308,36 @@ export default function GlobalTradeConnectPanel({ onUnauthorized, onUpdated }) {
                   <Trash2 size={14} /> Delete Registration
                 </button>
 
-                <div style={{ display: "inline-flex", gap: "8px" }}>
+                <div style={{ display: "inline-flex", gap: "8px", flexWrap: "wrap" }}>
                   <button
                     type="button"
-                    onClick={() => setShowReplyBox((prev) => !prev)}
+                    onClick={() => {
+                      const regId = reg.RegistrationId;
+                      setDetail(null);
+                      setShowReplyBox(false);
+                      navigate(`/admin/global-trade-connect/${regId}/send-product-details`);
+                    }}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      padding: "9px 15px",
+                      borderRadius: "8px",
+                      border: "none",
+                      background: "#f45b18",
+                      color: "#ffffff",
+                      fontWeight: 600,
+                      fontSize: "13px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Send size={14} /> Send Product Details
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowReplyBox((prev) => !prev);
+                    }}
                     style={{
                       display: "inline-flex",
                       alignItems: "center",

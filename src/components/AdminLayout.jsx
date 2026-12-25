@@ -48,42 +48,6 @@ export default function AdminLayout({
   });
   const [mobileOpen, setMobileOpen] = useState(false);
   const [changePwdOpen, setChangePwdOpen] = useState(false);
-  const [customBranding, setCustomBranding] = useState(() => {
-    try {
-      const savedLogo = localStorage.getItem("erp_company_logo");
-      const savedName = localStorage.getItem("erp_company_name");
-      return savedLogo ? { companyLogo: savedLogo, companyName: savedName || "" } : null;
-    } catch {
-      return null;
-    }
-  });
-
-  useEffect(() => {
-    let active = true;
-    const syncBranding = async () => {
-      try {
-        const token = localStorage.getItem("admin_token");
-        if (!token || token.split(".").length < 2) return;
-        const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
-        const userId = payload?.email || payload?.username;
-        if (!userId || userId === "admin") return;
-        const res = await fetch(`/api/erp/company-branding?username=${encodeURIComponent(userId)}`);
-        if (!res.ok) return;
-        const data = await res.json();
-        if (active && data?.success && data.companyLogo) {
-          setCustomBranding({ companyLogo: data.companyLogo, companyName: data.companyName || "" });
-          localStorage.setItem("erp_company_logo", data.companyLogo);
-          if (data.companyName) localStorage.setItem("erp_company_name", data.companyName);
-        }
-      } catch {
-        // Keep default Synergy5M branding when no custom tenant logo exists
-      }
-    };
-    syncBranding();
-    return () => {
-      active = false;
-    };
-  }, []);
 
   useEffect(() => {
     try {
@@ -108,10 +72,12 @@ export default function AdminLayout({
             ? "buyer-seller-email"
             : currentPath === "/demo-req"
               ? "erp-tracker"
-              : currentPath.startsWith("/admin/products") ||
-                  currentPath.startsWith("/admin/add-product")
-                ? "aggregate-product"
-                : "dashboard");
+              : currentPath.startsWith("/admin/global-trade-connect")
+                ? "globaltrade"
+                : currentPath.startsWith("/admin/products") ||
+                    currentPath.startsWith("/admin/add-product")
+                  ? "aggregate-product"
+                  : "dashboard");
 
   const defaultLogout = () => {
     setMobileOpen(false);
@@ -173,8 +139,8 @@ export default function AdminLayout({
           key: "globaltrade",
           label: "Global Trade Connect",
           icon: Globe,
-          tabId: "globaltrade",
-          path: "/admin?tab=globaltrade",
+          path: "/admin/global-trade-connect",
+          highlight: true,
         },
       ],
     },
@@ -254,20 +220,10 @@ export default function AdminLayout({
             }}
             title="Synergy5M Admin Dashboard"
           >
-            <div className="adm-brand-mark" style={customBranding?.companyLogo ? { background: "#ffffff", padding: "3px" } : undefined}>
-              {customBranding?.companyLogo ? (
-                <img
-                  src={customBranding.companyLogo}
-                  alt={customBranding.companyName || "Company Logo"}
-                  style={{ width: "100%", height: "100%", objectFit: "contain", borderRadius: "6px" }}
-                />
-              ) : (
-                "S5"
-              )}
-            </div>
+            <div className="adm-brand-mark">S5</div>
             {!collapsed && (
               <div className="adm-brand-text">
-                <div className="adm-brand-title">{customBranding?.companyName || "Synergy 5M"}</div>
+                <div className="adm-brand-title">Synergy 5M</div>
                 <div className="adm-brand-sub">Admin Console</div>
               </div>
             )}

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { useNavigate } from "react-router-dom";
 import AdminLayout from "./components/AdminLayout";
 import AdminDashboardOverview from "./components/AdminDashboardOverview";
 import SubscriptionInquiriesPanel from "./components/SubscriptionInquiriesPanel";
@@ -46,7 +47,7 @@ const IconSearch = (props) => (
 
 
 export default function AdminPanel() {
-
+  const navigate = useNavigate();
 
   const [isAuthenticated, setIsAuthenticated] = useState(
     localStorage.getItem("admin_logged_in") === "true" && Boolean(localStorage.getItem("admin_token"))
@@ -91,8 +92,6 @@ export default function AdminPanel() {
   const handleLogout = useCallback(() => {
     localStorage.removeItem("admin_logged_in");
     localStorage.removeItem("admin_token");
-    localStorage.removeItem("erp_company_logo");
-    localStorage.removeItem("erp_company_name");
     setIsAuthenticated(false);
     setDataList([]);
   }, []);
@@ -371,7 +370,7 @@ export default function AdminPanel() {
       </button>
       <button
         type="button"
-        onClick={() => setActiveTab("globaltrade")}
+        onClick={() => navigate("/admin/global-trade-connect")}
         style={{
           border: "none",
           padding: "7px 14px",

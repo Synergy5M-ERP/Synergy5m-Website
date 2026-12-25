@@ -410,7 +410,7 @@ export default function AdminDashboardOverview({
       color: "#062f63",
       bg: "#eff6ff",
       icon: Globe2,
-      action: () => onSelectTab("globaltrade"),
+      action: () => navigate("/admin/global-trade-connect"),
     },
     {
       title: "Aggregate Products",

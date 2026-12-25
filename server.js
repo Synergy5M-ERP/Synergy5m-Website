@@ -33,6 +33,21 @@ const {
   verifyBuyerOfferRef,
   buildSignedBuyerOfferUrl,
 } = require("./auth");
+const {
+  validateHsCodeFormatAndChapter,
+  searchWcoHsNomenclature,
+  calculateFtaAmounts,
+  assessRulesOfOrigin,
+  calculateDetailedLandedCost,
+  normalizeHsDigits,
+} = require("./services/hsnFtaValidator");
+const {
+  getConnectorStatus,
+  autoFetchOfficialTariff,
+  resolveBilateralFtaAgreement,
+  canonicalizeTradeCountry,
+  calculateStagedPreferentialRate,
+} = require("./services/tariffApiClient");
 
 const app = express();
 app.disable("x-powered-by");
@@ -2298,11 +2313,10 @@ app.patch("/api/admin/global-trade-registrations/:id/status", verifyAdminToken, 
               <div style="display:inline-block;padding:8px 16px;border-radius:999px;background:${badgeColor};color:#ffffff;font-weight:700;font-size:13px;margin-bottom:16px;">
                 ${escapeHtml(nextStatus)}
               </div>
-              ${
-                safeRemarks
-                  ? `<div style="background:#f8fafc;border-left:4px solid #0e7c86;border-radius:6px;padding:12px 14px;font-size:13.5px;line-height:1.6;color:#334155;margin-bottom:16px;"><strong>Review Notes:</strong><br/>${safeRemarks}</div>`
-                  : ""
-              }
+              ${safeRemarks
+          ? `<div style="background:#f8fafc;border-left:4px solid #0e7c86;border-radius:6px;padding:12px 14px;font-size:13.5px;line-height:1.6;color:#334155;margin-bottom:16px;"><strong>Review Notes:</strong><br/>${safeRemarks}</div>`
+          : ""
+        }
               <p style="margin:0;font-size:13px;color:#475569;line-height:1.6;">
                 Best regards,<br/>
                 <strong style="color:#062f63;">Synergy5M Global Trade Desk</strong><br/>
@@ -2500,12 +2514,1558 @@ app.delete("/api/admin/global-trade-registrations/:id", verifyAdminToken, async 
       }
       return res.json({ success: true, message: "Global Trade registration deleted successfully." });
     } catch (txErr) {
-      await transaction.rollback().catch(() => {});
+      await transaction.rollback().catch(() => { });
       throw txErr;
     }
   } catch (err) {
     console.error("Error deleting GlobalTradeRegistration:", err.message);
     return res.status(500).json({ success: false, message: "Failed to delete registration." });
+  }
+});
+
+const COUNTRY_SYNONYMS = {
+  uae: ["uae", "united arab emirates"],
+  "united arab emirates": ["uae", "united arab emirates"],
+  uk: ["uk", "united kingdom"],
+  "united kingdom": ["uk", "united kingdom"],
+  usa: ["usa", "united states", "united states of america"],
+  "united states": ["usa", "united states", "united states of america"],
+  "germany / eu": ["germany", "european union", "eu"],
+  "singapore (asean)": ["singapore"],
+  "switzerland (efta)": ["switzerland"],
+};
+
+function expandCountryAliasSet(countryList = []) {
+  const expanded = new Set();
+  for (const raw of countryList) {
+    const clean = String(raw || "").trim().toLowerCase();
+    if (!clean) continue;
+    expanded.add(clean);
+    const aliases = COUNTRY_SYNONYMS[clean] || [];
+    for (const a of aliases) expanded.add(a);
+  }
+  return expanded;
+}
+
+function matchesAnyTargetCountry(countryVal, aliasSet) {
+  if (!aliasSet || aliasSet.size === 0) return true;
+  const clean = String(countryVal || "").trim().toLowerCase();
+  if (!clean) return false;
+  for (const target of aliasSet) {
+    if (clean === target || clean.includes(target) || target.includes(clean)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+app.get("/api/admin/global-trade-registrations/:id/matching-sellers", verifyAdminToken, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id || Number.isNaN(id) || id <= 0) {
+    return res.status(400).json({ success: false, message: "Valid registration ID is required." });
+  }
+
+  const countryOverride = String(req.query.country || "").trim();
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(503).json({ success: false, message: "Database unavailable." });
+
+    const tblCheck = await pool.request().query(`
+      SELECT
+        OBJECT_ID('dbo.GlobalTradeRegistrations', 'U') AS MainTid,
+        OBJECT_ID('dbo.GlobalTradeCountryPreferences', 'U') AS PrefTid,
+        OBJECT_ID('dbo.Potential_Vendor', 'U') AS PvTid
+    `);
+    const meta = tblCheck.recordset?.[0] || {};
+    if (!meta.MainTid) {
+      return res.json({ success: true, enteredCountries: [], recipients: [] });
+    }
+
+    const regRes = await pool
+      .request()
+      .input("Id", sql.Int, id)
+      .query("SELECT TOP 1 RegistrationId, CountryOfRegistration, PreferredCountriesJson FROM dbo.GlobalTradeRegistrations WHERE RegistrationId = @Id");
+    const reg = regRes.recordset?.[0];
+    if (!reg) {
+      return res.status(404).json({ success: false, message: "Global Trade registration not found." });
+    }
+
+    let prefRows = [];
+    if (meta.PrefTid) {
+      const pRes = await pool
+        .request()
+        .input("Id", sql.Int, id)
+        .query("SELECT PreferredCountry, TradeAgreementGroup FROM dbo.GlobalTradeCountryPreferences WHERE RegistrationId = @Id");
+      prefRows = pRes.recordset || [];
+    }
+
+    const preferredJson = parseJsonSafe(reg.PreferredCountriesJson, []);
+    const enteredCountries = Array.from(
+      new Set([
+        ...(Array.isArray(preferredJson) ? preferredJson : []),
+        ...prefRows.map((p) => p.PreferredCountry),
+      ].map((c) => String(c || "").trim()).filter(Boolean))
+    );
+
+    const searchCountries = countryOverride
+      ? countryOverride.split(",").map((c) => c.trim()).filter(Boolean)
+      : enteredCountries.length > 0
+        ? enteredCountries
+        : String(reg.CountryOfRegistration || "").trim().toLowerCase() !== "india"
+          ? ["India"]
+          : [];
+
+    const aliasSet = expandCountryAliasSet(searchCountries);
+
+    const [otherGtcRes, pvRes] = await Promise.all([
+      pool
+        .request()
+        .input("SelfId", sql.Int, id)
+        .query(`
+          SELECT RegistrationId, ReferenceId, CompanyLegalName, CountryOfRegistration, CompanyEmail, BusinessCategories, VerificationStatus
+          FROM dbo.GlobalTradeRegistrations
+          WHERE RegistrationId <> @SelfId
+            AND ISNULL(VerificationStatus, '') <> 'Rejected'
+          ORDER BY RegistrationId DESC
+        `),
+      meta.PvTid
+        ? pool
+          .request()
+          .query("SELECT * FROM [dbo].[Potential_Vendor] WHERE Email IS NOT NULL AND LTRIM(RTRIM(Email)) <> '' AND (IsActive = 1 OR IsActive IS NULL) ORDER BY Id DESC")
+        : Promise.resolve({ recordset: [] }),
+    ]);
+
+    const recipients = [];
+    const indianRecipients = [];
+    const internationalRecipients = [];
+    const seenEmails = new Set();
+    const enteredAliasSet = expandCountryAliasSet(enteredCountries);
+
+    const isIndiaCountry = (countryStr, sourceStr) => {
+      const c = String(countryStr || "").trim().toLowerCase();
+      const s = String(sourceStr || "").trim().toUpperCase();
+      if (c === "india" || c === "in") return true;
+      if (!c && s !== "INTERNATIONAL") return true;
+      return false;
+    };
+
+    for (const r of otherGtcRes.recordset || []) {
+      const cleanEmail = String(r.CompanyEmail || "").trim().toLowerCase();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) continue;
+      seenEmails.add(cleanEmail);
+      const item = {
+        targetKey: `gtc:${r.RegistrationId}`,
+        sourceTable: "GlobalTrade",
+        referenceId: r.ReferenceId,
+        companyName: r.CompanyLegalName,
+        email: cleanEmail,
+        country: r.CountryOfRegistration || "",
+        category: r.BusinessCategories || "",
+        status: r.VerificationStatus || "Registration Submitted",
+        matchesEnteredCountry:
+          enteredAliasSet.size > 0 && matchesAnyTargetCountry(r.CountryOfRegistration, enteredAliasSet),
+      };
+      if (isIndiaCountry(r.CountryOfRegistration, "")) {
+        indianRecipients.push(item);
+      } else {
+        internationalRecipients.push(item);
+      }
+      if (matchesAnyTargetCountry(r.CountryOfRegistration, aliasSet)) {
+        recipients.push(item);
+      }
+    }
+
+    for (const pv of pvRes.recordset || []) {
+      const cleanEmail = String(pv.Email || "").trim().toLowerCase();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) continue;
+      if (seenEmails.has(cleanEmail)) continue;
+      const pvCountry =
+        String(pv.Country || "").trim() ||
+        (String(pv.Source || "").trim().toUpperCase() === "INTERNATIONAL" ? "International" : "India");
+      seenEmails.add(cleanEmail);
+      const item = {
+        targetKey: `pv:${pv.Id}`,
+        sourceTable: "VendorDirectory",
+        referenceId: `PV-${pv.Id}`,
+        companyName: pv.Company_Name || pv.Contact_Person || cleanEmail,
+        email: cleanEmail,
+        country: pvCountry,
+        category: String(pv.Category || "").trim(),
+        status: pv.Source || "Directory",
+        matchesEnteredCountry:
+          enteredAliasSet.size > 0 && matchesAnyTargetCountry(pvCountry, enteredAliasSet),
+      };
+      if (isIndiaCountry(pvCountry, pv.Source)) {
+        indianRecipients.push(item);
+      } else {
+        internationalRecipients.push(item);
+      }
+      if (matchesAnyTargetCountry(pvCountry, aliasSet)) {
+        recipients.push(item);
+      }
+    }
+
+    internationalRecipients.sort((a, b) => Number(b.matchesEnteredCountry) - Number(a.matchesEnteredCountry));
+
+    return res.json({
+      success: true,
+      enteredCountries,
+      recipients,
+      indianRecipients,
+      internationalRecipients,
+    });
+  } catch (err) {
+    console.error("Error loading matching sellers for registration:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load matching counterparties." });
+  }
+});
+
+app.post("/api/admin/global-trade-registrations/:id/send-product-details", verifyAdminToken, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id || Number.isNaN(id) || id <= 0) {
+    return res.status(400).json({ success: false, message: "Valid registration ID is required." });
+  }
+
+  const b = req.body || {};
+  const productIds = (Array.isArray(b.productIds) ? b.productIds : [])
+    .map((n) => parseInt(n, 10))
+    .filter((n) => n > 0);
+  const recipientKeys = Array.from(
+    new Set((Array.isArray(b.recipientKeys) ? b.recipientKeys : []).map((k) => String(k || "").trim()).filter(Boolean))
+  );
+  const extraEmails = (Array.isArray(b.additionalEmails) ? b.additionalEmails : String(b.additionalEmails || "").split(/[,;\n]+/))
+    .map((e) => String(e || "").trim().toLowerCase())
+    .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+  const customNote = String(b.customNote || "").trim();
+  const shareContactDetails = Boolean(b.shareContactDetails);
+
+  if (recipientKeys.length === 0 && extraEmails.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Please select at least one seller/company or enter a recipient email address.",
+    });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(503).json({ success: false, message: "Database unavailable." });
+
+    const tblCheck = await pool.request().query(`
+      SELECT
+        OBJECT_ID('dbo.GlobalTradeRegistrations', 'U') AS MainTid,
+        OBJECT_ID('dbo.GlobalTradeProducts', 'U') AS ProdTid,
+        OBJECT_ID('dbo.GlobalTradeCountryPreferences', 'U') AS PrefTid,
+        OBJECT_ID('dbo.Potential_Vendor', 'U') AS PvTid
+    `);
+    const meta = tblCheck.recordset?.[0] || {};
+    if (!meta.MainTid) {
+      return res.status(404).json({ success: false, message: "GlobalTradeRegistrations table not found." });
+    }
+
+    const regRes = await pool
+      .request()
+      .input("Id", sql.Int, id)
+      .query("SELECT TOP 1 * FROM dbo.GlobalTradeRegistrations WHERE RegistrationId = @Id");
+    const reg = regRes.recordset?.[0];
+    if (!reg) {
+      return res.status(404).json({ success: false, message: "Global Trade registration not found." });
+    }
+
+    let prodRows = [];
+    if (meta.ProdTid) {
+      const pRes = await pool
+        .request()
+        .input("Id", sql.Int, id)
+        .query("SELECT * FROM dbo.GlobalTradeProducts WHERE RegistrationId = @Id ORDER BY ProductId ASC");
+      prodRows = (pRes.recordset || []).map((p) => ({
+        ...p,
+        capacity: parseJsonSafe(p.CapacityJson, {}),
+        volumeFrequency: parseJsonSafe(p.VolumeFrequencyJson, {}),
+      }));
+      if (productIds.length > 0) {
+        prodRows = prodRows.filter((p) => productIds.includes(p.ProductId));
+      }
+    }
+
+    if (prodRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Please select at least one product to send.",
+      });
+    }
+
+    let prefRows = [];
+    if (meta.PrefTid) {
+      const cRes = await pool
+        .request()
+        .input("Id", sql.Int, id)
+        .query("SELECT PreferredCountry, TradeAgreementGroup FROM dbo.GlobalTradeCountryPreferences WHERE RegistrationId = @Id");
+      prefRows = cRes.recordset || [];
+    }
+
+    const preferredJson = parseJsonSafe(reg.PreferredCountriesJson, []);
+    const enteredCountries = Array.from(
+      new Set([
+        ...(Array.isArray(b.targetCountries) && b.targetCountries.length > 0 ? b.targetCountries : []),
+        ...(Array.isArray(preferredJson) ? preferredJson : []),
+        ...prefRows.map((p) => p.PreferredCountry),
+      ].map((c) => String(c || "").trim()).filter(Boolean))
+    );
+
+    const gtcTargetIds = recipientKeys
+      .filter((k) => k.startsWith("gtc:"))
+      .map((k) => parseInt(k.slice(4), 10))
+      .filter((n) => n > 0);
+    const pvTargetIds = recipientKeys
+      .filter((k) => k.startsWith("pv:"))
+      .map((k) => parseInt(k.slice(3), 10))
+      .filter((n) => n > 0);
+
+    const recipients = [];
+    const seen = new Set();
+
+    if (gtcTargetIds.length > 0) {
+      const gReq = pool.request();
+      const ph = gtcTargetIds.map((v, idx) => {
+        gReq.input(`GId${idx}`, sql.Int, v);
+        return `@GId${idx}`;
+      });
+      const gRes = await gReq.query(
+        `SELECT RegistrationId, CompanyLegalName, CompanyEmail, CountryOfRegistration FROM dbo.GlobalTradeRegistrations WHERE RegistrationId IN (${ph.join(", ")})`
+      );
+      for (const r of gRes.recordset || []) {
+        const em = String(r.CompanyEmail || "").trim().toLowerCase();
+        if (em && !seen.has(em)) {
+          seen.add(em);
+          recipients.push({
+            email: em,
+            companyName: r.CompanyLegalName || "Partner",
+            country: r.CountryOfRegistration || "",
+          });
+        }
+      }
+    }
+
+    if (pvTargetIds.length > 0 && meta.PvTid) {
+      const pvReq = pool.request();
+      const ph = pvTargetIds.map((v, idx) => {
+        pvReq.input(`PId${idx}`, sql.Int, v);
+        return `@PId${idx}`;
+      });
+      const pvRes = await pvReq.query(
+        `SELECT * FROM [dbo].[Potential_Vendor] WHERE Id IN (${ph.join(", ")})`
+      );
+      for (const pv of pvRes.recordset || []) {
+        const em = String(pv.Email || "").trim().toLowerCase();
+        if (em && !seen.has(em)) {
+          seen.add(em);
+          recipients.push({
+            email: em,
+            companyName: pv.Company_Name || pv.Contact_Person || "Partner",
+            country: pv.Country || "",
+          });
+        }
+      }
+    }
+
+    for (const em of extraEmails) {
+      if (!seen.has(em)) {
+        seen.add(em);
+        recipients.push({
+          email: em,
+          companyName: "Valued Trade Partner",
+          country: enteredCountries[0] || "",
+        });
+      }
+    }
+
+    if (recipients.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "No valid recipient email addresses found.",
+      });
+    }
+
+    const commercial = parseJsonSafe(reg.CommercialTermsJson, {});
+    const productRowsHtml = prodRows
+      .map((p) => {
+        const uom = p.volumeFrequency?.uom || "";
+        const cap = p.capacity?.monthlyCapacity ? `${p.capacity.monthlyCapacity} ${uom}` : "-";
+        const moq = p.capacity?.moq ? `${p.capacity.moq} ${uom}` : "-";
+        return `<tr>
+          <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;"><strong>${escapeHtml(p.ProductName)}</strong>${p.ModelGrade ? `<br/><span style="font-size:11.5px;color:#64748b;">${escapeHtml(p.ModelGrade)}</span>` : ""}</td>
+          <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">${escapeHtml(p.ProductCategory || "-")}</td>
+          <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-weight:700;">${escapeHtml(p.HsCode || "-")}</td>
+          <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">Cap: ${escapeHtml(cap)}<br/>MOQ: ${escapeHtml(moq)}</td>
+        </tr>`;
+      })
+      .join("");
+
+    const contactBannerHtml = shareContactDetails
+      ? `<div style="background:#f0fdfa;border:1px solid #99f6e4;border-radius:8px;padding:10px 14px;font-size:12.5px;color:#0f2a47;margin-bottom:16px;">
+          <strong>Partner Contact:</strong> ${escapeHtml(reg.CompanyLegalName)} &bull; ${escapeHtml(reg.CompanyEmail)} &bull; ${escapeHtml(reg.ContactNumber)}
+        </div>`
+      : `<div style="background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:10px 14px;font-size:12.5px;color:#9a3412;margin-bottom:16px;">
+          <strong>Synergy5M Trade Coordination:</strong> Partner contact details remain protected under intermediary confidentiality. Reply to <strong>${escapeHtml(process.env.SALES_EMAIL || "sales@synergy5m.com")}</strong> referencing <strong>${escapeHtml(reg.ReferenceId)}</strong> with your offer or interest.
+        </div>`;
+
+    const agreementTags = Array.from(
+      new Set(prefRows.map((p) => p.TradeAgreementGroup).filter(Boolean))
+    );
+
+    const ftaDetailsInput = Array.isArray(b.ftaDetails) ? b.ftaDetails : [];
+    const ftaByProductId = new Map();
+    for (const fd of ftaDetailsInput) {
+      if (fd && fd.productId !== undefined && fd.productId !== null) {
+        ftaByProductId.set(Number(fd.productId), fd);
+      }
+    }
+
+    let dbTariffRows = [];
+    const ftaTblRes = await pool.request().query(`SELECT OBJECT_ID('dbo.GlobalTradeFtaTariffs', 'U') AS FtaTid`);
+    if (ftaTblRes.recordset?.[0]?.FtaTid) {
+      const hsPrefixes = Array.from(
+        new Set(
+          prodRows
+            .map((p) => normalizeHsDigits(p.HsCode).slice(0, 6))
+            .filter((code) => code.length >= 4)
+        )
+      );
+      if (hsPrefixes.length > 0) {
+        const tReq = pool.request();
+        const hsConds = hsPrefixes.map((code, idx) => {
+          tReq.input(`Hs${idx}`, sql.NVarChar(20), `${code}%`);
+          return `HsCode LIKE @Hs${idx}`;
+        });
+        const tRes = await tReq.query(`
+          SELECT * FROM dbo.GlobalTradeFtaTariffs
+          WHERE IsActive = 1 AND (${hsConds.join(" OR ")})
+          ORDER BY TariffId DESC
+        `);
+        dbTariffRows = tRes.recordset || [];
+      }
+    }
+
+    const findMatchingDbTariff = (product, recCountry) => {
+      const pHs8 = normalizeHsDigits(product.NationalTariffCode);
+      const pHs6 = normalizeHsDigits(product.HsCode).slice(0, 6);
+      const ctrySet = expandCountryAliasSet(
+        recCountry ? [recCountry] : enteredCountries.length > 0 ? enteredCountries : []
+      );
+      return dbTariffRows.find((tr) => {
+        const trHs = normalizeHsDigits(tr.HsCode);
+        const hsMatch = (pHs8 && trHs === pHs8) || (pHs6 && trHs.slice(0, 6) === pHs6);
+        if (!hsMatch) return false;
+        if (ctrySet.size === 0) return true;
+        return matchesAnyTargetCountry(tr.ImportCountry, ctrySet);
+      }) || null;
+    };
+
+    const salesEmail = process.env.SALES_EMAIL || process.env.SMTP_USER || "sales@synergy5m.com";
+    const emailTasks = [];
+
+    for (const rec of recipients) {
+      const ftaRowsHtml = prodRows
+        .map((p) => {
+          const override = ftaByProductId.get(Number(p.ProductId)) || {};
+          const hsCheck = validateHsCodeFormatAndChapter(
+            override.hsCode || p.HsCode,
+            override.nationalTariffCode || p.NationalTariffCode
+          );
+          const dbTariff = findMatchingDbTariff(p, rec.country);
+          const agreementName = String(
+            override.ftaAgreement || (dbTariff && dbTariff.FtaAgreement) || agreementTags.join(", ") || ""
+          ).trim();
+          const normalPct =
+            override.normalDutyPct !== undefined && override.normalDutyPct !== ""
+              ? Number(override.normalDutyPct)
+              : dbTariff
+                ? Number(dbTariff.NormalDutyPct)
+                : NaN;
+          const ftaPct =
+            override.preferentialFtaPct !== undefined && override.preferentialFtaPct !== ""
+              ? Number(override.preferentialFtaPct)
+              : dbTariff
+                ? Number(dbTariff.PreferentialFtaPct)
+                : NaN;
+          const customsVal = Number(override.customsValue);
+          const curr = String(override.currency || commercial.currency || (dbTariff && dbTariff.Currency) || "USD").trim();
+          const originRule = String(override.originRule || (dbTariff && dbTariff.OriginRule) || "").trim();
+          const hsDesc = String(
+            override.hsDescription ||
+            (dbTariff && dbTariff.HsDescription) ||
+            hsCheck.hsDescription ||
+            hsCheck.headingDescription ||
+            hsCheck.chapterTitle ||
+            ""
+          ).trim();
+
+          const calc = calculateFtaAmounts({
+            customsValue: customsVal,
+            normalDutyPct: Number.isFinite(normalPct) ? normalPct : "",
+            preferentialFtaPct: Number.isFinite(ftaPct) ? ftaPct : "",
+          });
+
+          const hasRates = Number.isFinite(normalPct) && Number.isFinite(ftaPct);
+          if (!hsCheck.chapterTitle && !hasRates && !agreementName && !calc.hasCalculatedAmounts) {
+            return "";
+          }
+
+          return `<tr>
+            <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">
+              <strong>${escapeHtml(p.ProductName)}</strong><br/>
+              <span style="font-family:monospace;font-size:11.5px;color:#0f2a47;">HS ${escapeHtml(hsCheck.normalizedHs6 || p.HsCode || "-")}</span>
+              <span style="display:inline-block;margin-left:4px;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:${hsCheck.isValid ? "#ecfdf5;color:#065f46" : "#fef2f2;color:#991b1b"};">
+                ${hsCheck.isValid ? `Valid Ch.${escapeHtml(hsCheck.chapter)}` : "Check HS"}
+              </span>
+              ${hsDesc ? `<div style="font-size:11px;color:#64748b;margin-top:2px;">${escapeHtml(hsDesc)}</div>` : ""}
+            </td>
+            <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">
+              ${escapeHtml(agreementName || "Standard / To Verify")}
+              ${originRule ? `<div style="font-size:11px;color:#475569;margin-top:2px;">Rule: ${escapeHtml(originRule)}</div>` : ""}
+            </td>
+            <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">
+              ${hasRates ? `Normal: <strong>${normalPct}%</strong><br/>FTA: <strong style="color:#0e7c86;">${ftaPct}%</strong>` : "On Schedule / Verifiable"}
+            </td>
+            <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">
+              ${calc.hasCalculatedAmounts
+              ? `Value: ${escapeHtml(curr)} ${customsVal.toLocaleString("en-IN", { maximumFractionDigits: 2 })}<br/>
+                     Normal Duty: ${escapeHtml(curr)} ${calc.normalDutyAmount.toLocaleString("en-IN", { maximumFractionDigits: 2 })}<br/>
+                     FTA Duty: ${escapeHtml(curr)} ${calc.ftaDutyAmount.toLocaleString("en-IN", { maximumFractionDigits: 2 })}<br/>
+                     <strong style="color:#065f46;">FTA Benefit / Savings: ${escapeHtml(curr)} ${calc.ftaSavingsAmount.toLocaleString("en-IN", { maximumFractionDigits: 2 })}</strong>`
+              : hasRates
+                ? `Reduction: <strong>${Number((normalPct - ftaPct).toFixed(2))}% pts</strong>`
+                : "-"
+            }
+            </td>
+          </tr>`;
+        })
+        .filter(Boolean)
+        .join("");
+
+      const ftaSectionHtml = ftaRowsHtml
+        ? `<div style="margin-bottom:14px;">
+            <div style="font-size:12.5px;font-weight:700;color:#062f63;margin-bottom:6px;text-transform:uppercase;">
+              HSN Verification &amp; FTA Customs Duty Benefit Estimate
+            </div>
+            <table width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #bfdbfe;font-size:12px;text-align:left;background:#f8fbff;">
+              <thead>
+                <tr style="background:#eff6ff;color:#062f63;">
+                  <th style="padding:7px 10px;border-bottom:1px solid #bfdbfe;">Product &amp; Verified HS</th>
+                  <th style="padding:7px 10px;border-bottom:1px solid #bfdbfe;">FTA Agreement &amp; Origin</th>
+                  <th style="padding:7px 10px;border-bottom:1px solid #bfdbfe;">Duty Rates</th>
+                  <th style="padding:7px 10px;border-bottom:1px solid #bfdbfe;">Described FTA Amount</th>
+                </tr>
+              </thead>
+              <tbody>${ftaRowsHtml}</tbody>
+            </table>
+            <div style="font-size:11px;color:#64748b;margin-top:4px;">
+              Note: FTA preferential rates and estimated duty savings are indicative and subject to product Rules of Origin, valid Certificate of Origin, and importing Customs assessment.
+            </div>
+          </div>`
+        : "";
+      const mailHtml = `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:0;background:#f8fafc;font-family:'Segoe UI',Arial,sans-serif;color:#1e293b;">
+  <table width="100%" cellspacing="0" cellpadding="0" style="padding:24px 12px;background:#f8fafc;">
+    <tr>
+      <td align="center">
+        <table width="640" cellspacing="0" cellpadding="0" style="max-width:640px;width:100%;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+          <tr>
+            <td style="background:linear-gradient(135deg,#062f63 0%,#0e7c86 100%);padding:20px 26px;border-bottom:4px solid #f45b18;color:#ffffff;">
+              <div style="font-size:11px;font-weight:700;color:#99f6e4;text-transform:uppercase;letter-spacing:0.08em;">
+                Synergy5M Global Trade Connect &bull; Ref ${escapeHtml(reg.ReferenceId)}
+              </div>
+              <h2 style="margin:6px 0 0;font-size:19px;">International Product Opportunity (${escapeHtml(reg.CountryOfRegistration)} &rarr; ${escapeHtml(rec.country || enteredCountries.join(", ") || "Target Market")})</h2>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:22px 26px;">
+              <p style="margin:0 0 12px;font-size:14.5px;color:#0f172a;">
+                Dear Team at <strong>${escapeHtml(rec.companyName)}</strong>,
+              </p>
+              <p style="margin:0 0 14px;font-size:13.5px;line-height:1.6;color:#334155;">
+                We are sharing verified product details from a registered <strong>${escapeHtml(reg.CountryOfRegistration)}</strong> trade partner (${escapeHtml(reg.BusinessCategories)}) targeting your country / FTA corridor (${escapeHtml(enteredCountries.join(", ") || rec.country || "International")}):
+              </p>
+              ${customNote
+          ? `<div style="background:#f0fdfa;border-left:4px solid #0e7c86;border-radius:6px;padding:10px 14px;font-size:13.5px;color:#0f2a47;margin-bottom:14px;">${escapeHtml(customNote).replace(/\r?\n/g, "<br/>")}</div>`
+          : ""
+        }
+              <table width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #e2e8f0;font-size:12.5px;text-align:left;margin-bottom:14px;">
+                <thead>
+                  <tr style="background:#f8fafc;color:#475569;">
+                    <th style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">Product / Grade</th>
+                    <th style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">Category</th>
+                    <th style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">HS Code</th>
+                    <th style="padding:8px 10px;border-bottom:1px solid #e2e8f0;">Capacity / MOQ</th>
+                  </tr>
+                </thead>
+                <tbody>${productRowsHtml}</tbody>
+              </table>
+              <p style="margin:0 0 14px;font-size:12.5px;color:#334155;">
+                <strong>Commercial Preferences:</strong> Currency ${escapeHtml(commercial.currency || "USD")} &bull;
+                Incoterms: ${escapeHtml((commercial.incoterms || []).join(", ") || "Negotiable")} &bull;
+                Payment Terms: ${escapeHtml((commercial.paymentTerms || []).join(", ") || "Negotiable")}
+                ${agreementTags.length > 0 ? `<br/><strong>FTA Groups:</strong> ${escapeHtml(agreementTags.join(", "))}` : ""}
+              </p>
+              ${ftaSectionHtml}
+              ${contactBannerHtml}
+              <p style="margin:0;font-size:13px;color:#475569;line-height:1.6;">
+                Best regards,<br/>
+                <strong style="color:#062f63;">Synergy5M Global Trade Desk</strong><br/>
+                <a href="mailto:${escapeHtml(salesEmail)}" style="color:#0e7c86;text-decoration:none;">${escapeHtml(salesEmail)}</a>
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+      if (process.env.SMTP_USER && process.env.SMTP_PASS) {
+        emailTasks.push({
+          mailOptions: {
+            from: `"Synergy5M Global Trade Connect" <${process.env.SMTP_USER}>`,
+            to: rec.email,
+            cc: salesEmail,
+            replyTo: salesEmail,
+            subject: `Global Trade Connect Product Opportunity [${reg.ReferenceId}]: ${prodRows.map((p) => p.ProductName).join(", ").slice(0, 80)}`,
+            html: mailHtml,
+          },
+        });
+      }
+    }
+
+    if (emailTasks.length > 0) {
+      dispatchEmailTasksInBackground(emailTasks);
+    }
+
+    return res.json({
+      success: true,
+      sentCount: recipients.length,
+      emailDispatched: emailTasks.length > 0,
+      message: `Product details ${emailTasks.length > 0 ? "dispatched" : "prepared (SMTP not configured)"} to ${recipients.length} seller/counterparty email(s).`,
+    });
+  } catch (err) {
+    console.error("Error sending Global Trade product details:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to send product details." });
+  }
+});
+
+// Live WCO HS Code / Name Search Endpoint for Dropdown Autocomplete
+app.get("/api/admin/global-trade-connect/search-hs", verifyAdminToken, (req, res) => {
+  const q = String(req.query.q || "").trim();
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 25, 1), 50);
+  const results = searchWcoHsNomenclature(q, limit);
+  return res.json({
+    success: true,
+    results,
+  });
+});
+
+// Validate Product HSN Codes + Look up Official FTA Tariff Schedule Rows
+app.post("/api/admin/global-trade-connect/validate-hsn-fta", verifyAdminToken, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const productsInput = Array.isArray(b.products) ? b.products : [];
+    const targetCountries = Array.isArray(b.targetCountries)
+      ? b.targetCountries.map((c) => String(c || "").trim()).filter(Boolean)
+      : [];
+    const exportCountry = String(b.exportCountry || "India").trim();
+
+    const pool = await poolPromise;
+    let tariffTableExists = false;
+    let tariffRows = [];
+
+    if (pool) {
+      const tblRes = await pool
+        .request()
+        .query("SELECT OBJECT_ID('dbo.GlobalTradeFtaTariffs', 'U') AS FtaTid");
+      tariffTableExists = Boolean(tblRes.recordset?.[0]?.FtaTid);
+
+      if (tariffTableExists) {
+        const hsPrefixes = Array.from(
+          new Set(
+            productsInput
+              .map((p) => normalizeHsDigits(p.hsCode || p.HsCode).slice(0, 6))
+              .filter((code) => code.length >= 4)
+          )
+        );
+        if (hsPrefixes.length > 0) {
+          const tReq = pool.request();
+          const hsConds = hsPrefixes.map((code, idx) => {
+            tReq.input(`Hs${idx}`, sql.NVarChar(20), `${code}%`);
+            return `HsCode LIKE @Hs${idx}`;
+          });
+          const tRes = await tReq.query(`
+            SELECT * FROM dbo.GlobalTradeFtaTariffs
+            WHERE IsActive = 1 AND (${hsConds.join(" OR ")})
+            ORDER BY TariffId DESC
+          `);
+          tariffRows = tRes.recordset || [];
+        }
+      }
+    }
+
+    const ctrySet = expandCountryAliasSet(targetCountries);
+    const expSet = expandCountryAliasSet(exportCountry ? [exportCountry] : []);
+
+    const results = productsInput.map((p) => {
+      const validation = validateHsCodeFormatAndChapter(
+        p.hsCode || p.HsCode,
+        p.nationalTariffCode || p.NationalTariffCode,
+        {
+          productName: p.productName || p.ProductName || "",
+          productCategory: p.productCategory || p.ProductCategory || "",
+        }
+      );
+      const pHs6 = validation.normalizedHs6;
+      const pHs8 = validation.normalizedHs8;
+
+      const matchedTariffs = tariffRows.filter((tr) => {
+        const trHs = normalizeHsDigits(tr.HsCode);
+        const hsMatch = (pHs8 && trHs === pHs8) || (pHs6 && trHs.slice(0, 6) === pHs6);
+        if (!hsMatch) return false;
+        const expMatch = expSet.size === 0 || matchesAnyTargetCountry(tr.ExportCountry, expSet);
+        const impMatch = ctrySet.size === 0 || matchesAnyTargetCountry(tr.ImportCountry, ctrySet);
+        return expMatch && impMatch;
+      });
+
+      const suggestedCorridor =
+        targetCountries
+          .map((tc) => resolveBilateralFtaAgreement(exportCountry, tc))
+          .find((c) => c.ftaAgreement) || null;
+
+      return {
+        productId: p.productId || p.ProductId || null,
+        productName: p.productName || p.ProductName || "",
+        validation,
+        matchedTariffs,
+        suggestedCorridor,
+      };
+    });
+
+    return res.json({
+      success: true,
+      tariffTableExists,
+      results,
+    });
+  } catch (err) {
+    console.error("Error validating HSN & FTA tariffs:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to validate HSN codes." });
+  }
+});
+
+// Correct / Save Updated HSN Code on a Registered Global Trade Product
+app.patch("/api/admin/global-trade-products/:productId/hsn", verifyAdminToken, async (req, res) => {
+  const productId = parseInt(req.params.productId, 10);
+  if (!productId || Number.isNaN(productId) || productId <= 0) {
+    return res.status(400).json({ success: false, message: "Valid ProductId is required." });
+  }
+
+  const hsDigits = normalizeHsDigits(req.body?.hsCode);
+  const natDigits = normalizeHsDigits(req.body?.nationalTariffCode);
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(503).json({ success: false, message: "Database unavailable." });
+
+    const tblRes = await pool
+      .request()
+      .query("SELECT OBJECT_ID('dbo.GlobalTradeProducts', 'U') AS ProdTid");
+    if (!tblRes.recordset?.[0]?.ProdTid) {
+      return res.status(404).json({ success: false, message: "GlobalTradeProducts table not found." });
+    }
+
+    const existingRes = await pool
+      .request()
+      .input("ProductId", sql.Int, productId)
+      .query("SELECT TOP 1 ProductId, ProductName, ProductCategory FROM dbo.GlobalTradeProducts WHERE ProductId = @ProductId");
+    const existingProd = existingRes.recordset?.[0];
+    if (!existingProd) {
+      return res.status(404).json({ success: false, message: "Product not found." });
+    }
+
+    const validation = validateHsCodeFormatAndChapter(hsDigits, natDigits, {
+      productName: existingProd.ProductName,
+      productCategory: existingProd.ProductCategory,
+    });
+
+    if (!validation.isValid) {
+      return res.status(400).json({
+        success: false,
+        message: validation.issues[0] || "Invalid HS Code.",
+        validation,
+      });
+    }
+
+    await pool
+      .request()
+      .input("ProductId", sql.Int, productId)
+      .input("HsCode", sql.NVarChar(20), validation.normalizedHs6)
+      .input("NationalTariffCode", sql.NVarChar(30), validation.normalizedHs8 || null)
+      .query(`
+        UPDATE dbo.GlobalTradeProducts
+        SET HsCode = @HsCode,
+            NationalTariffCode = COALESCE(@NationalTariffCode, NationalTariffCode)
+        WHERE ProductId = @ProductId
+      `);
+
+    return res.json({
+      success: true,
+      hsCode: validation.normalizedHs6,
+      nationalTariffCode: validation.normalizedHs8,
+      validation,
+      message: `HS Code updated to ${validation.normalizedHs6} (${validation.hsDescription || validation.chapterTitle}).`,
+    });
+  } catch (err) {
+    console.error("Error updating GlobalTradeProducts HS code:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to update HS Code." });
+  }
+});
+
+// Connector Status & Live Official API Auto-Fetch for GlobalTradeFtaTariffs
+app.get("/api/admin/global-trade-fta-tariffs/connectors", verifyAdminToken, (req, res) => {
+  return res.json({
+    success: true,
+    connectors: getConnectorStatus(),
+  });
+});
+
+async function getFtaTariffSchemaFlags(pool) {
+  const res = await pool.request().query(`
+    SELECT
+      OBJECT_ID('dbo.GlobalTradeFtaTariffs', 'U') AS FtaTid,
+      COL_LENGTH('dbo.GlobalTradeFtaTariffs', 'EffectiveFrom') AS HasExtendedCols,
+      COL_LENGTH('dbo.GlobalTradeFtaTariffs', 'VerificationStatus') AS HasVerificationCols,
+      COL_LENGTH('dbo.GlobalTradeFtaTariffs', 'CountryOfOrigin') AS HasAuditCols,
+      COL_LENGTH('dbo.GlobalTradeFtaTariffs', 'NationalTariffCode') AS HasAnnexCols,
+      COLUMNPROPERTY(OBJECT_ID('dbo.GlobalTradeFtaTariffs'), 'NormalDutyPct', 'AllowsNull') AS DutyColsNullable
+  `);
+  const row = res.recordset?.[0] || {};
+  return {
+    tableExists: Boolean(row.FtaTid),
+    hasExtendedCols: Boolean(row.HasExtendedCols),
+    hasVerificationCols: Boolean(row.HasVerificationCols),
+    hasAuditCols: Boolean(row.HasAuditCols),
+    hasAnnexCols: Boolean(row.HasAnnexCols),
+    dutyColsNullable: Number(row.DutyColsNullable) === 1,
+  };
+}
+
+function toIsoDateOnly(val) {
+  if (!val) return "";
+  const str = val instanceof Date ? val.toISOString() : String(val);
+  const m = str.match(/^\d{4}-\d{2}-\d{2}/);
+  return m ? m[0] : "";
+}
+
+app.get("/api/admin/global-trade-fta-tariffs/auto-fetch", verifyAdminToken, async (req, res) => {
+  const hsCode = String(req.query.hsCode || "").trim();
+  const importCountry = String(req.query.importCountry || "").trim();
+  const exportCountry = String(req.query.exportCountry || "India").trim();
+  const countryOfOrigin = String(req.query.countryOfOrigin || exportCountry || "India").trim();
+  const asOfDate = toIsoDateOnly(req.query.asOfDate) || new Date().toISOString().slice(0, 10);
+
+  if (!hsCode) {
+    return res.status(400).json({ success: false, message: "HS Code is required for auto-fetch." });
+  }
+
+  try {
+    // 1. Check if already stored in dbo.GlobalTradeFtaTariffs for this HS + Export/Origin/Import corridor & effective date
+    const pool = await poolPromise;
+    const normHs = normalizeHsDigits(hsCode);
+    const expCanon = canonicalizeTradeCountry(exportCountry);
+    const originCanon = canonicalizeTradeCountry(countryOfOrigin);
+    const impCanon = canonicalizeTradeCountry(importCountry);
+
+    if (pool && normHs.length >= 6 && impCanon) {
+      const schemaFlags = await getFtaTariffSchemaFlags(pool);
+      if (schemaFlags.tableExists) {
+        const dbRes = await pool
+          .request()
+          .input("HsPrefix", sql.NVarChar(20), `${normHs.slice(0, 6)}%`)
+          .query(`
+            SELECT * FROM dbo.GlobalTradeFtaTariffs
+            WHERE IsActive = 1 AND HsCode LIKE @HsPrefix
+            ORDER BY CASE WHEN LEN(HsCode) >= 8 THEN 0 ELSE 1 END, TariffId DESC
+          `);
+        const expSet = expandCountryAliasSet(expCanon ? [expCanon] : []);
+        const originSet = expandCountryAliasSet(originCanon ? [originCanon] : []);
+        const impSet = expandCountryAliasSet([impCanon]);
+        const dbMatch = (dbRes.recordset || []).find((row) => {
+          const corridorOk =
+            matchesAnyTargetCountry(row.ImportCountry, impSet) &&
+            (expSet.size === 0 || matchesAnyTargetCountry(row.ExportCountry, expSet));
+          if (!corridorOk) return false;
+          if (row.CountryOfOrigin && originSet.size > 0 && !matchesAnyTargetCountry(row.CountryOfOrigin, originSet)) {
+            return false;
+          }
+          const effFrom = toIsoDateOnly(row.EffectiveFrom);
+          const effTo = toIsoDateOnly(row.EffectiveTo);
+          if (effFrom && asOfDate < effFrom) return false;
+          if (effTo && asOfDate > effTo) return false;
+          return true;
+        });
+        if (dbMatch) {
+          const hsVal = validateHsCodeFormatAndChapter(hsCode);
+          const dbNormal =
+            dbMatch.NormalDutyPct !== null && dbMatch.NormalDutyPct !== undefined
+              ? Number(dbMatch.NormalDutyPct)
+              : null;
+          const dbPrefExplicit =
+            dbMatch.PreferentialFtaPct !== null && dbMatch.PreferentialFtaPct !== undefined
+              ? Number(dbMatch.PreferentialFtaPct)
+              : null;
+          const corridorMeta = resolveBilateralFtaAgreement(dbMatch.ExportCountry, dbMatch.ImportCountry);
+          const stagingCalc = calculateStagedPreferentialRate({
+            baseMfnRate: dbNormal,
+            stagingCategory: dbMatch.TariffCategory,
+            agreementEifDate: corridorMeta.agreementEifDate || toIsoDateOnly(dbMatch.EffectiveFrom) || "2022-05-01",
+            expectedImportDate: asOfDate,
+            explicitPreferentialRate: dbPrefExplicit,
+          });
+          const resolvedPref = dbPrefExplicit !== null ? dbPrefExplicit : stagingCalc.preferentialRate;
+          const resolvedStatus =
+            dbNormal === null && !dbMatch.SpecificDutyText
+              ? "Pending Verification"
+              : dbMatch.VerificationStatus || "Pending Verification";
+
+          return res.json({
+            success: true,
+            validation: hsVal,
+            data: {
+              hsCode: dbMatch.HsCode,
+              nationalTariffCode: dbMatch.NationalTariffCode || (normalizeHsDigits(dbMatch.HsCode).length >= 8 ? dbMatch.HsCode : ""),
+              hsDescription: dbMatch.HsDescription || hsVal.hsDescription || hsVal.chapterTitle || "",
+              hsClassificationSource: "WCO HS 2022 Nomenclature (Classification Only)",
+              exportCountry: dbMatch.ExportCountry,
+              countryOfOrigin: dbMatch.CountryOfOrigin || countryOfOrigin || dbMatch.ExportCountry,
+              importCountry: dbMatch.ImportCountry,
+              ftaAgreement: dbMatch.FtaAgreement,
+              agreementStatus: dbMatch.AgreementStatus || corridorMeta.agreementStatus || "Database Schedule",
+              normalDutyPct: dbNormal,
+              preferentialFtaPct: resolvedPref,
+              dutyCalculationType: dbMatch.DutyCalculationType || "Ad Valorem (%)",
+              specificDutyText: dbMatch.SpecificDutyText || "",
+              additionalDutiesPct:
+                dbMatch.AdditionalDutiesPct !== null && dbMatch.AdditionalDutiesPct !== undefined
+                  ? Number(dbMatch.AdditionalDutiesPct)
+                  : null,
+              importVatPct:
+                dbMatch.ImportVatPct !== null && dbMatch.ImportVatPct !== undefined
+                  ? Number(dbMatch.ImportVatPct)
+                  : null,
+              tariffCategory: dbMatch.TariffCategory || "",
+              stagingCalculation: stagingCalc,
+              effectiveFrom: toIsoDateOnly(dbMatch.EffectiveFrom),
+              effectiveTo: toIsoDateOnly(dbMatch.EffectiveTo),
+              originRule: dbMatch.OriginRule || corridorMeta.originRule || "",
+              cooRequirements: dbMatch.CooRequirements || corridorMeta.cooRequirements || "",
+              sourceReference: dbMatch.SourceReference || corridorMeta.sourceReference || "Saved dbo.GlobalTradeFtaTariffs",
+              sourceAgency: dbMatch.SourceAgency || corridorMeta.sourceAgency || dbMatch.SourceName || "Saved Database Schedule",
+              sourceName: dbMatch.SourceName || "Saved Database Schedule",
+              sourceUrl: dbMatch.SourceURL || corridorMeta.sourceUrl || "",
+              tariffVersion: dbMatch.TariffVersion || "Database Schedule",
+              notificationRef: dbMatch.NotificationRef || "",
+              retrievedDate: dbMatch.RetrievedDate || new Date().toISOString(),
+              verificationStatus: resolvedStatus,
+              approvedBy: dbMatch.ApprovedBy || "",
+              approvedAt: dbMatch.ApprovedAt || null,
+              matchedCommodities: [],
+              stageDiagnostics: {
+                hsClassification: { status: "ok", agency: "WCO HS 2022", detail: `HS ${dbMatch.HsCode}` },
+                agreementMatching: { status: "ok", agreement: dbMatch.FtaAgreement, detail: dbMatch.AgreementStatus || "Matched in DB" },
+                tariffCodeMapping: { status: dbMatch.NationalTariffCode ? "ok" : "pending", hsCode: dbMatch.HsCode, nationalTariffCode: dbMatch.NationalTariffCode || "" },
+                tariffLookup: { status: dbNormal !== null ? "ok" : "unavailable", sourceAgency: dbMatch.SourceAgency || dbMatch.SourceName || "Database", sourceUrl: dbMatch.SourceURL || "" },
+                rulesOfOriginLookup: { status: dbMatch.OriginRule ? "ok" : "pending", detail: dbMatch.OriginRule || "" },
+              },
+              apiUsed: "Saved Database Schedule",
+              note: `Loaded active tariff rate as of ${asOfDate} (${dbMatch.FtaAgreement}: Normal ${dbNormal !== null ? `${dbNormal}%` : dbMatch.SpecificDutyText || "Pending"
+                } vs FTA ${resolvedPref !== null ? `${resolvedPref}%` : "Pending"}${stagingCalc.stagingApplied ? ` — ${stagingCalc.reason}` : ""}).`,
+            },
+          });
+        }
+      }
+    }
+
+    // 2. Resolve bilateral India FTA corridor + WCO HS + USITC / GOV.UK / EU TARIC / optional WTO API
+    const result = await autoFetchOfficialTariff({
+      hsCode,
+      importCountry,
+      exportCountry,
+      countryOfOrigin,
+      asOfDate,
+    });
+    // console.info("[FTA_LOOKUP]", {
+    //   hsCode,
+    //   exportCountry,
+    //   importCountry,
+    //   asOfDate,
+    //   ok: result.ok,
+    //   sourceName: result.data?.sourceName || "none",
+    //   verificationStatus: result.data?.verificationStatus || "Not Available",
+    // });
+    if (!result.ok) {
+      return res.status(400).json({
+        success: false,
+        message: result.message || "Invalid HS Code.",
+        validation: result.validation,
+      });
+    }
+    return res.json({
+      success: true,
+      validation: result.validation,
+      data: result.data,
+    });
+  } catch (err) {
+    console.error("Error auto-fetching official tariff:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to auto-fetch tariff data." });
+  }
+});
+
+// Evaluate Rules of Origin Eligibility + Detailed FTA Duty & Landed Cost Calculator
+app.post("/api/admin/global-trade-fta-tariffs/evaluate", verifyAdminToken, (req, res) => {
+  const b = req.body || {};
+  const originResult = assessRulesOfOrigin(b.origin || {});
+  const calcResult = calculateDetailedLandedCost(b.calculator || {});
+  return res.json({
+    success: true,
+    originAssessment: originResult,
+    dutyCalculation: calcResult,
+  });
+});
+
+// Bulk Import Excel / CSV FTA Tariff Rows into dbo.GlobalTradeFtaTariffs
+app.post("/api/admin/global-trade-fta-tariffs/bulk-import", verifyAdminToken, async (req, res) => {
+  const rowsInput = Array.isArray(req.body?.rows) ? req.body.rows : [];
+  if (rowsInput.length === 0) {
+    return res.status(400).json({ success: false, message: "No rows provided for import." });
+  }
+  if (rowsInput.length > 500) {
+    return res.status(400).json({ success: false, message: "Please import up to 500 rows per batch." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(503).json({ success: false, message: "Database unavailable." });
+
+    const schemaFlags = await getFtaTariffSchemaFlags(pool);
+    if (!schemaFlags.tableExists) {
+      return res.status(400).json({
+        success: false,
+        tableMissing: true,
+        message: "Table dbo.GlobalTradeFtaTariffs does not exist yet. Run sql/global_trade_fta_tariffs.sql manually.",
+      });
+    }
+
+    const validRows = [];
+    const errors = [];
+
+    rowsInput.forEach((raw, idx) => {
+      const rowNum = idx + 1;
+      const hsRaw = normalizeHsDigits(raw.hsCode);
+      const natRaw = normalizeHsDigits(raw.nationalTariffCode);
+      const hsVal = validateHsCodeFormatAndChapter(hsRaw || natRaw);
+      const agreement = String(raw.ftaAgreement || "").trim();
+      const exportCountry = String(raw.exportCountry || "India").trim() || "India";
+      const importCountry = String(raw.importCountry || "").trim();
+
+      const hasNormal = raw.normalDutyPct !== "" && raw.normalDutyPct !== null && raw.normalDutyPct !== undefined;
+      const hasFta = raw.preferentialFtaPct !== "" && raw.preferentialFtaPct !== null && raw.preferentialFtaPct !== undefined;
+      const normalPct = hasNormal ? Number(raw.normalDutyPct) : null;
+      let ftaPct = hasFta ? Number(raw.preferentialFtaPct) : null;
+
+      if (!hsVal.isValid) {
+        errors.push({ row: rowNum, hsCode: hsRaw, reason: hsVal.issues[0] || "Invalid HS Code" });
+        return;
+      }
+      if (!agreement || !importCountry) {
+        errors.push({ row: rowNum, hsCode: hsRaw, reason: "Missing FTA Agreement or Import Country" });
+        return;
+      }
+      if (hasNormal && (!Number.isFinite(normalPct) || normalPct < 0)) {
+        errors.push({ row: rowNum, hsCode: hsRaw, reason: "Normal Duty % must be a valid number >= 0 (or leave empty for Pending Verification)" });
+        return;
+      }
+      if (hasFta && (!Number.isFinite(ftaPct) || ftaPct < 0)) {
+        errors.push({ row: rowNum, hsCode: hsRaw, reason: "Preferential FTA % must be a valid number >= 0 (or leave empty to stage/pend)" });
+        return;
+      }
+
+      const stagingCategory = String(raw.tariffCategory || raw.stagingCategory || "").trim() || null;
+      const corridorMeta = resolveBilateralFtaAgreement(exportCountry, importCountry);
+      if (normalPct !== null && ftaPct === null && stagingCategory) {
+        const staged = calculateStagedPreferentialRate({
+          baseMfnRate: normalPct,
+          stagingCategory,
+          agreementEifDate: corridorMeta.agreementEifDate || toIsoDateOnly(raw.effectiveFrom) || "2022-05-01",
+          expectedImportDate: toIsoDateOnly(raw.asOfDate) || new Date().toISOString().slice(0, 10),
+        });
+        ftaPct = staged.preferentialRate;
+      }
+
+      if ((normalPct === null || ftaPct === null) && !schemaFlags.dutyColsNullable) {
+        errors.push({
+          row: rowNum,
+          hsCode: hsRaw,
+          reason: "Missing Normal/Preferential Duty % (apply nullable sql/global_trade_fta_tariffs.sql update or supply numeric rates)",
+        });
+        return;
+      }
+
+      const hasVerifiedRates = normalPct !== null && ftaPct !== null && Boolean(String(raw.sourceUrl || corridorMeta.sourceUrl || raw.sourceReference || "").trim());
+      const rowVerifStatus =
+        normalPct === null || ftaPct === null
+          ? "Pending Verification"
+          : String(raw.verificationStatus || (hasVerifiedRates ? "Verified" : "Pending Verification")).trim();
+
+      validRows.push({
+        hsCode: hsRaw || natRaw,
+        nationalTariffCode: natRaw || (hsRaw.length >= 8 ? hsRaw : null),
+        hsDescription:
+          String(raw.hsDescription || hsVal.hsDescription || hsVal.chapterTitle || "").trim() || null,
+        ftaAgreement: agreement,
+        agreementStatus: String(raw.agreementStatus || corridorMeta.agreementStatus || "").trim() || null,
+        exportCountry,
+        countryOfOrigin: String(raw.countryOfOrigin || exportCountry).trim() || exportCountry,
+        importCountry,
+        normalDutyPct: normalPct,
+        preferentialFtaPct: ftaPct,
+        dutyCalculationType: String(raw.dutyCalculationType || "Ad Valorem (%)").trim() || "Ad Valorem (%)",
+        additionalDutiesPct:
+          raw.additionalDutiesPct !== "" && raw.additionalDutiesPct !== null && raw.additionalDutiesPct !== undefined && Number.isFinite(Number(raw.additionalDutiesPct))
+            ? Number(raw.additionalDutiesPct)
+            : null,
+        importVatPct:
+          raw.importVatPct !== "" && raw.importVatPct !== null && raw.importVatPct !== undefined && Number.isFinite(Number(raw.importVatPct))
+            ? Number(raw.importVatPct)
+            : null,
+        tariffCategory: stagingCategory,
+        effectiveFrom: toIsoDateOnly(raw.effectiveFrom) || null,
+        effectiveTo: toIsoDateOnly(raw.effectiveTo) || null,
+        originRule: String(raw.originRule || corridorMeta.originRule || "").trim() || null,
+        cooRequirements: String(raw.cooRequirements || corridorMeta.cooRequirements || "").trim() || null,
+        sourceReference: String(raw.sourceReference || corridorMeta.sourceReference || "Excel/CSV Official Schedule Import").trim(),
+        sourceAgency: String(raw.sourceAgency || corridorMeta.sourceAgency || "").trim() || null,
+        sourceName: String(raw.sourceName || raw.sourceAgency || corridorMeta.sourceAgency || "Excel/CSV Bulk Import").trim(),
+        sourceUrl: String(raw.sourceUrl || corridorMeta.sourceUrl || "").trim() || null,
+        verificationStatus: rowVerifStatus,
+        currency: String(raw.currency || "USD").trim() || "USD",
+      });
+    });
+
+    if (validRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        importedCount: 0,
+        skippedCount: errors.length,
+        errors,
+        message: "No valid rows to import. Please fix the reported row errors.",
+      });
+    }
+
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      for (const vr of validRows) {
+        const reqTx = new sql.Request(tx)
+          .input("HsCode", sql.NVarChar(20), vr.hsCode)
+          .input("HsDescription", sql.NVarChar(400), vr.hsDescription)
+          .input("FtaAgreement", sql.NVarChar(150), vr.ftaAgreement)
+          .input("ExportCountry", sql.NVarChar(120), vr.exportCountry)
+          .input("ImportCountry", sql.NVarChar(120), vr.importCountry)
+          .input("NormalDutyPct", sql.Decimal(8, 2), vr.normalDutyPct)
+          .input("PreferentialFtaPct", sql.Decimal(8, 2), vr.preferentialFtaPct)
+          .input("OriginRule", sql.NVarChar(300), vr.originRule)
+          .input("SourceReference", sql.NVarChar(300), vr.sourceReference)
+          .input("Currency", sql.NVarChar(10), vr.currency);
+
+        if (schemaFlags.hasAnnexCols && schemaFlags.hasAuditCols) {
+          reqTx
+            .input("NationalTariffCode", sql.NVarChar(30), vr.nationalTariffCode)
+            .input("AgreementStatus", sql.NVarChar(120), vr.agreementStatus)
+            .input("CountryOfOrigin", sql.NVarChar(120), vr.countryOfOrigin)
+            .input("DutyCalculationType", sql.NVarChar(40), vr.dutyCalculationType)
+            .input("AdditionalDutiesPct", sql.Decimal(8, 2), vr.additionalDutiesPct)
+            .input("ImportVatPct", sql.Decimal(8, 2), vr.importVatPct)
+            .input("TariffCategory", sql.NVarChar(80), vr.tariffCategory)
+            .input("EffectiveFrom", sql.Date, vr.effectiveFrom)
+            .input("EffectiveTo", sql.Date, vr.effectiveTo)
+            .input("CooRequirements", sql.NVarChar(300), vr.cooRequirements)
+            .input("SourceAgency", sql.NVarChar(150), vr.sourceAgency)
+            .input("SourceName", sql.NVarChar(120), vr.sourceName)
+            .input("SourceURL", sql.NVarChar(500), vr.sourceUrl)
+            .input("RetrievedDate", sql.DateTime2, new Date())
+            .input("VerificationStatus", sql.NVarChar(60), vr.verificationStatus);
+          await reqTx.query(`
+            INSERT INTO dbo.GlobalTradeFtaTariffs
+              (HsCode, NationalTariffCode, HsDescription, FtaAgreement, AgreementStatus, ExportCountry, CountryOfOrigin, ImportCountry, NormalDutyPct, PreferentialFtaPct, DutyCalculationType, AdditionalDutiesPct, ImportVatPct, TariffCategory, EffectiveFrom, EffectiveTo, OriginRule, CooRequirements, SourceReference, SourceAgency, SourceName, SourceURL, RetrievedDate, VerificationStatus, Currency)
+            VALUES
+              (@HsCode, @NationalTariffCode, @HsDescription, @FtaAgreement, @AgreementStatus, @ExportCountry, @CountryOfOrigin, @ImportCountry, @NormalDutyPct, @PreferentialFtaPct, @DutyCalculationType, @AdditionalDutiesPct, @ImportVatPct, @TariffCategory, @EffectiveFrom, @EffectiveTo, @OriginRule, @CooRequirements, @SourceReference, @SourceAgency, @SourceName, @SourceURL, @RetrievedDate, @VerificationStatus, @Currency)
+          `);
+        } else if (schemaFlags.hasExtendedCols) {
+          reqTx
+            .input("DutyCalculationType", sql.NVarChar(40), vr.dutyCalculationType)
+            .input("AdditionalDutiesPct", sql.Decimal(8, 2), vr.additionalDutiesPct)
+            .input("ImportVatPct", sql.Decimal(8, 2), vr.importVatPct)
+            .input("TariffCategory", sql.NVarChar(80), vr.tariffCategory)
+            .input("EffectiveFrom", sql.Date, vr.effectiveFrom)
+            .input("EffectiveTo", sql.Date, vr.effectiveTo);
+          await reqTx.query(`
+            INSERT INTO dbo.GlobalTradeFtaTariffs
+              (HsCode, HsDescription, FtaAgreement, ExportCountry, ImportCountry, NormalDutyPct, PreferentialFtaPct, DutyCalculationType, AdditionalDutiesPct, ImportVatPct, TariffCategory, EffectiveFrom, EffectiveTo, OriginRule, SourceReference, Currency)
+            VALUES
+              (@HsCode, @HsDescription, @FtaAgreement, @ExportCountry, @ImportCountry, @NormalDutyPct, @PreferentialFtaPct, @DutyCalculationType, @AdditionalDutiesPct, @ImportVatPct, @TariffCategory, @EffectiveFrom, @EffectiveTo, @OriginRule, @SourceReference, @Currency)
+          `);
+        } else {
+          await reqTx.query(`
+            INSERT INTO dbo.GlobalTradeFtaTariffs
+              (HsCode, HsDescription, FtaAgreement, ExportCountry, ImportCountry, NormalDutyPct, PreferentialFtaPct, OriginRule, SourceReference, Currency)
+            VALUES
+              (@HsCode, @HsDescription, @FtaAgreement, @ExportCountry, @ImportCountry, @NormalDutyPct, @PreferentialFtaPct, @OriginRule, @SourceReference, @Currency)
+          `);
+        }
+      }
+      await tx.commit();
+    } catch (txErr) {
+      await tx.rollback().catch(() => { });
+      throw txErr;
+    }
+
+    return res.status(201).json({
+      success: true,
+      importedCount: validRows.length,
+      skippedCount: errors.length,
+      errors,
+      message: `Imported ${validRows.length} FTA tariff schedule row(s)${errors.length > 0 ? ` (${errors.length} invalid row(s) skipped)` : ""}.`,
+    });
+  } catch (err) {
+    console.error("Error bulk importing GlobalTradeFtaTariffs:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to bulk import FTA tariff rows." });
+  }
+});
+
+// Admin CRUD for dbo.GlobalTradeFtaTariffs (HSN & FTA Tariff Schedule Master)
+app.get("/api/admin/global-trade-fta-tariffs", verifyAdminToken, async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(503).json({ success: false, message: "Database unavailable." });
+
+    const tblRes = await pool
+      .request()
+      .query("SELECT OBJECT_ID('dbo.GlobalTradeFtaTariffs', 'U') AS FtaTid");
+    if (!tblRes.recordset?.[0]?.FtaTid) {
+      return res.json({ success: true, tableMissing: true, data: [] });
+    }
+
+    const search = String(req.query.search || "").trim();
+    const request = pool.request();
+    let whereSql = "WHERE IsActive = 1";
+    if (search) {
+      request.input("Search", sql.NVarChar(150), `%${search}%`);
+      whereSql += ` AND (HsCode LIKE @Search OR HsDescription LIKE @Search OR FtaAgreement LIKE @Search OR ImportCountry LIKE @Search OR ExportCountry LIKE @Search)`;
+    }
+
+    const rowsRes = await request.query(`
+      SELECT * FROM dbo.GlobalTradeFtaTariffs
+      ${whereSql}
+      ORDER BY UpdatedAt DESC, TariffId DESC
+    `);
+
+    return res.json({
+      success: true,
+      tableMissing: false,
+      data: rowsRes.recordset || [],
+    });
+  } catch (err) {
+    console.error("Error listing GlobalTradeFtaTariffs:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load FTA tariff records." });
+  }
+});
+
+app.post("/api/admin/global-trade-fta-tariffs", verifyAdminToken, async (req, res) => {
+  const b = req.body || {};
+  const hsValidation = validateHsCodeFormatAndChapter(b.hsCode);
+  if (!hsValidation.isValid) {
+    return res.status(400).json({
+      success: false,
+      message: hsValidation.issues[0] || "Invalid HS Code.",
+      validation: hsValidation,
+    });
+  }
+
+  const agreement = String(b.ftaAgreement || "").trim();
+  const exportCountry = String(b.exportCountry || "India").trim();
+  const countryOfOrigin = String(b.countryOfOrigin || exportCountry).trim();
+  const importCountry = String(b.importCountry || "").trim();
+  const dutyCalcType = String(b.dutyCalculationType || "Ad Valorem (%)").trim() || "Ad Valorem (%)";
+  const specificDutyText = String(b.specificDutyText || "").trim();
+  const verifStatus = String(b.verificationStatus || "Pending Verification").trim() || "Pending Verification";
+
+  const hasNormalRaw = b.normalDutyPct !== "" && b.normalDutyPct !== null && b.normalDutyPct !== undefined;
+  const hasPrefRaw = b.preferentialFtaPct !== "" && b.preferentialFtaPct !== null && b.preferentialFtaPct !== undefined;
+  const normalDutyPct = hasNormalRaw ? Number(b.normalDutyPct) : null;
+  const preferentialFtaPct = hasPrefRaw ? Number(b.preferentialFtaPct) : null;
+
+  if (!agreement || !importCountry) {
+    return res.status(400).json({
+      success: false,
+      message: "FTA Agreement and Import Country are required.",
+    });
+  }
+  if (hasNormalRaw && !Number.isFinite(normalDutyPct)) {
+    return res.status(400).json({ success: false, message: "Normal MFN Duty % must be a valid number." });
+  }
+  if (hasPrefRaw && !Number.isFinite(preferentialFtaPct)) {
+    return res.status(400).json({ success: false, message: "Preferential FTA Duty % must be a valid number." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(503).json({ success: false, message: "Database unavailable." });
+
+    const schemaFlags = await getFtaTariffSchemaFlags(pool);
+    if (!schemaFlags.tableExists) {
+      return res.status(400).json({
+        success: false,
+        tableMissing: true,
+        message: "Table dbo.GlobalTradeFtaTariffs does not exist yet. Run sql/global_trade_fta_tariffs.sql manually.",
+      });
+    }
+
+    if ((normalDutyPct === null || preferentialFtaPct === null) && !schemaFlags.dutyColsNullable) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Normal Duty % and Preferential FTA % cannot be empty until sql/global_trade_fta_tariffs.sql nullable update is applied, or enter numeric duty rates.",
+      });
+    }
+
+    const reqIns = pool
+      .request()
+      .input("HsCode", sql.NVarChar(20), normalizeHsDigits(b.hsCode))
+      .input("HsDescription", sql.NVarChar(400), String(b.hsDescription || hsValidation.hsDescription || hsValidation.chapterTitle || "").trim() || null)
+      .input("FtaAgreement", sql.NVarChar(150), agreement)
+      .input("ExportCountry", sql.NVarChar(120), exportCountry)
+      .input("ImportCountry", sql.NVarChar(120), importCountry)
+      .input("NormalDutyPct", sql.Decimal(8, 2), normalDutyPct)
+      .input("PreferentialFtaPct", sql.Decimal(8, 2), preferentialFtaPct)
+      .input("OriginRule", sql.NVarChar(300), String(b.originRule || "").trim() || null)
+      .input("SourceReference", sql.NVarChar(300), String(b.sourceReference || "").trim() || null)
+      .input("Currency", sql.NVarChar(10), String(b.currency || "USD").trim() || "USD");
+
+    const addlNum =
+      b.additionalDutiesPct !== "" && b.additionalDutiesPct !== null && b.additionalDutiesPct !== undefined && Number.isFinite(Number(b.additionalDutiesPct))
+        ? Number(b.additionalDutiesPct)
+        : null;
+    const vatNum =
+      b.importVatPct !== "" && b.importVatPct !== null && b.importVatPct !== undefined && Number.isFinite(Number(b.importVatPct))
+        ? Number(b.importVatPct)
+        : null;
+
+    let ins;
+    if (schemaFlags.hasAnnexCols && schemaFlags.hasAuditCols) {
+      reqIns
+        .input("NationalTariffCode", sql.NVarChar(30), String(b.nationalTariffCode || "").trim() || null)
+        .input("AgreementStatus", sql.NVarChar(120), String(b.agreementStatus || "").trim() || null)
+        .input("CountryOfOrigin", sql.NVarChar(120), countryOfOrigin || null)
+        .input("DutyCalculationType", sql.NVarChar(40), dutyCalcType)
+        .input("SpecificDutyText", sql.NVarChar(200), specificDutyText || null)
+        .input("AdditionalDutiesPct", sql.Decimal(8, 2), addlNum)
+        .input("ImportVatPct", sql.Decimal(8, 2), vatNum)
+        .input("TariffCategory", sql.NVarChar(80), String(b.tariffCategory || "").trim() || null)
+        .input("EffectiveFrom", sql.Date, toIsoDateOnly(b.effectiveFrom) || null)
+        .input("EffectiveTo", sql.Date, toIsoDateOnly(b.effectiveTo) || null)
+        .input("CooRequirements", sql.NVarChar(300), String(b.cooRequirements || "").trim() || null)
+        .input("SourceAgency", sql.NVarChar(150), String(b.sourceAgency || b.sourceName || "").trim() || null)
+        .input("SourceName", sql.NVarChar(120), String(b.sourceName || "Admin Manual Entry").trim())
+        .input("SourceURL", sql.NVarChar(500), String(b.sourceUrl || "").trim() || null)
+        .input("TariffVersion", sql.NVarChar(80), String(b.tariffVersion || "").trim() || null)
+        .input("NotificationRef", sql.NVarChar(200), String(b.notificationRef || "").trim() || null)
+        .input("RetrievedDate", sql.DateTime2, b.retrievedDate ? new Date(b.retrievedDate) : new Date())
+        .input("VerificationStatus", sql.NVarChar(60), verifStatus);
+      ins = await reqIns.query(`
+        INSERT INTO dbo.GlobalTradeFtaTariffs
+          (HsCode, NationalTariffCode, HsDescription, FtaAgreement, AgreementStatus, ExportCountry, CountryOfOrigin, ImportCountry, NormalDutyPct, PreferentialFtaPct, DutyCalculationType, SpecificDutyText, AdditionalDutiesPct, ImportVatPct, TariffCategory, EffectiveFrom, EffectiveTo, OriginRule, CooRequirements, SourceReference, SourceAgency, SourceName, SourceURL, TariffVersion, NotificationRef, RetrievedDate, VerificationStatus, Currency)
+        OUTPUT INSERTED.*
+        VALUES
+          (@HsCode, @NationalTariffCode, @HsDescription, @FtaAgreement, @AgreementStatus, @ExportCountry, @CountryOfOrigin, @ImportCountry, @NormalDutyPct, @PreferentialFtaPct, @DutyCalculationType, @SpecificDutyText, @AdditionalDutiesPct, @ImportVatPct, @TariffCategory, @EffectiveFrom, @EffectiveTo, @OriginRule, @CooRequirements, @SourceReference, @SourceAgency, @SourceName, @SourceURL, @TariffVersion, @NotificationRef, @RetrievedDate, @VerificationStatus, @Currency)
+      `);
+    } else if (schemaFlags.hasAuditCols) {
+      reqIns
+        .input("AgreementStatus", sql.NVarChar(120), String(b.agreementStatus || "").trim() || null)
+        .input("CountryOfOrigin", sql.NVarChar(120), countryOfOrigin || null)
+        .input("DutyCalculationType", sql.NVarChar(40), dutyCalcType)
+        .input("SpecificDutyText", sql.NVarChar(200), specificDutyText || null)
+        .input("AdditionalDutiesPct", sql.Decimal(8, 2), addlNum)
+        .input("ImportVatPct", sql.Decimal(8, 2), vatNum)
+        .input("TariffCategory", sql.NVarChar(80), String(b.tariffCategory || "").trim() || null)
+        .input("EffectiveFrom", sql.Date, toIsoDateOnly(b.effectiveFrom) || null)
+        .input("EffectiveTo", sql.Date, toIsoDateOnly(b.effectiveTo) || null)
+        .input("CooRequirements", sql.NVarChar(300), String(b.cooRequirements || "").trim() || null)
+        .input("SourceName", sql.NVarChar(120), String(b.sourceName || "Admin Manual Entry").trim())
+        .input("SourceURL", sql.NVarChar(500), String(b.sourceUrl || "").trim() || null)
+        .input("TariffVersion", sql.NVarChar(80), String(b.tariffVersion || "").trim() || null)
+        .input("NotificationRef", sql.NVarChar(200), String(b.notificationRef || "").trim() || null)
+        .input("RetrievedDate", sql.DateTime2, b.retrievedDate ? new Date(b.retrievedDate) : new Date())
+        .input("VerificationStatus", sql.NVarChar(60), verifStatus);
+      ins = await reqIns.query(`
+        INSERT INTO dbo.GlobalTradeFtaTariffs
+          (HsCode, HsDescription, FtaAgreement, AgreementStatus, ExportCountry, CountryOfOrigin, ImportCountry, NormalDutyPct, PreferentialFtaPct, DutyCalculationType, SpecificDutyText, AdditionalDutiesPct, ImportVatPct, TariffCategory, EffectiveFrom, EffectiveTo, OriginRule, CooRequirements, SourceReference, SourceName, SourceURL, TariffVersion, NotificationRef, RetrievedDate, VerificationStatus, Currency)
+        OUTPUT INSERTED.*
+        VALUES
+          (@HsCode, @HsDescription, @FtaAgreement, @AgreementStatus, @ExportCountry, @CountryOfOrigin, @ImportCountry, @NormalDutyPct, @PreferentialFtaPct, @DutyCalculationType, @SpecificDutyText, @AdditionalDutiesPct, @ImportVatPct, @TariffCategory, @EffectiveFrom, @EffectiveTo, @OriginRule, @CooRequirements, @SourceReference, @SourceName, @SourceURL, @TariffVersion, @NotificationRef, @RetrievedDate, @VerificationStatus, @Currency)
+      `);
+    } else if (schemaFlags.hasVerificationCols) {
+      reqIns
+        .input("DutyCalculationType", sql.NVarChar(40), dutyCalcType)
+        .input("AdditionalDutiesPct", sql.Decimal(8, 2), addlNum)
+        .input("ImportVatPct", sql.Decimal(8, 2), vatNum)
+        .input("TariffCategory", sql.NVarChar(80), String(b.tariffCategory || "").trim() || null)
+        .input("EffectiveFrom", sql.Date, toIsoDateOnly(b.effectiveFrom) || null)
+        .input("EffectiveTo", sql.Date, toIsoDateOnly(b.effectiveTo) || null)
+        .input("SourceName", sql.NVarChar(120), String(b.sourceName || "Admin Manual Entry").trim())
+        .input("SourceURL", sql.NVarChar(500), String(b.sourceUrl || "").trim() || null)
+        .input("RetrievedDate", sql.DateTime2, b.retrievedDate ? new Date(b.retrievedDate) : new Date())
+        .input("VerificationStatus", sql.NVarChar(60), verifStatus);
+      ins = await reqIns.query(`
+        INSERT INTO dbo.GlobalTradeFtaTariffs
+          (HsCode, HsDescription, FtaAgreement, ExportCountry, ImportCountry, NormalDutyPct, PreferentialFtaPct, DutyCalculationType, AdditionalDutiesPct, ImportVatPct, TariffCategory, EffectiveFrom, EffectiveTo, OriginRule, SourceReference, SourceName, SourceURL, RetrievedDate, VerificationStatus, Currency)
+        OUTPUT INSERTED.*
+        VALUES
+          (@HsCode, @HsDescription, @FtaAgreement, @ExportCountry, @ImportCountry, @NormalDutyPct, @PreferentialFtaPct, @DutyCalculationType, @AdditionalDutiesPct, @ImportVatPct, @TariffCategory, @EffectiveFrom, @EffectiveTo, @OriginRule, @SourceReference, @SourceName, @SourceURL, @RetrievedDate, @VerificationStatus, @Currency)
+      `);
+    } else if (schemaFlags.hasExtendedCols) {
+      reqIns
+        .input("DutyCalculationType", sql.NVarChar(40), String(b.dutyCalculationType || "Ad Valorem (%)").trim() || "Ad Valorem (%)")
+        .input("AdditionalDutiesPct", sql.Decimal(8, 2), Number.isFinite(Number(b.additionalDutiesPct)) ? Number(b.additionalDutiesPct) : 0)
+        .input("ImportVatPct", sql.Decimal(8, 2), Number.isFinite(Number(b.importVatPct)) ? Number(b.importVatPct) : 0)
+        .input("TariffCategory", sql.NVarChar(80), String(b.tariffCategory || "").trim() || null)
+        .input("EffectiveFrom", sql.Date, toIsoDateOnly(b.effectiveFrom) || null)
+        .input("EffectiveTo", sql.Date, toIsoDateOnly(b.effectiveTo) || null);
+      ins = await reqIns.query(`
+        INSERT INTO dbo.GlobalTradeFtaTariffs
+          (HsCode, HsDescription, FtaAgreement, ExportCountry, ImportCountry, NormalDutyPct, PreferentialFtaPct, DutyCalculationType, AdditionalDutiesPct, ImportVatPct, TariffCategory, EffectiveFrom, EffectiveTo, OriginRule, SourceReference, Currency)
+        OUTPUT INSERTED.*
+        VALUES
+          (@HsCode, @HsDescription, @FtaAgreement, @ExportCountry, @ImportCountry, @NormalDutyPct, @PreferentialFtaPct, @DutyCalculationType, @AdditionalDutiesPct, @ImportVatPct, @TariffCategory, @EffectiveFrom, @EffectiveTo, @OriginRule, @SourceReference, @Currency)
+      `);
+    } else {
+      ins = await reqIns.query(`
+        INSERT INTO dbo.GlobalTradeFtaTariffs
+          (HsCode, HsDescription, FtaAgreement, ExportCountry, ImportCountry, NormalDutyPct, PreferentialFtaPct, OriginRule, SourceReference, Currency)
+        OUTPUT INSERTED.*
+        VALUES
+          (@HsCode, @HsDescription, @FtaAgreement, @ExportCountry, @ImportCountry, @NormalDutyPct, @PreferentialFtaPct, @OriginRule, @SourceReference, @Currency)
+      `);
+    }
+
+    return res.status(201).json({
+      success: true,
+      data: ins.recordset?.[0] || null,
+      validation: hsValidation,
+      message: "FTA tariff rate saved successfully.",
+    });
+  } catch (err) {
+    console.error("Error saving GlobalTradeFtaTariffs row:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to save FTA tariff record." });
+  }
+});
+
+// Admin Verification & Approval Endpoint (preserves historical tariff schedules; updates verification/approval metadata)
+app.patch("/api/admin/global-trade-fta-tariffs/:tariffId/verify", verifyAdminToken, async (req, res) => {
+  const tariffId = parseInt(req.params.tariffId, 10);
+  if (!tariffId || Number.isNaN(tariffId) || tariffId <= 0) {
+    return res.status(400).json({ success: false, message: "Valid TariffId is required." });
+  }
+
+  const allowedStatuses = new Set(["Verified", "Pending Verification", "Requires Manual Review", "Not Available", "Expired"]);
+  const nextStatus = String(req.body?.verificationStatus || "Verified").trim();
+  if (!allowedStatuses.has(nextStatus)) {
+    return res.status(400).json({ success: false, message: "Invalid VerificationStatus." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(503).json({ success: false, message: "Database unavailable." });
+
+    const schemaFlags = await getFtaTariffSchemaFlags(pool);
+    if (!schemaFlags.tableExists || !schemaFlags.hasVerificationCols) {
+      return res.status(400).json({
+        success: false,
+        message: "Verification columns missing on dbo.GlobalTradeFtaTariffs. Run sql/global_trade_fta_tariffs.sql.",
+      });
+    }
+
+    const adminIdentity = String(req.admin?.email || req.admin?.username || "admin").trim();
+    const reqUpd = pool
+      .request()
+      .input("TariffId", sql.Int, tariffId)
+      .input("VerificationStatus", sql.NVarChar(60), nextStatus);
+
+    let upd;
+    if (schemaFlags.hasAuditCols) {
+      reqUpd.input("ApprovedBy", sql.NVarChar(150), adminIdentity);
+      upd = await reqUpd.query(`
+        UPDATE dbo.GlobalTradeFtaTariffs
+        SET VerificationStatus = @VerificationStatus,
+            ApprovedBy = @ApprovedBy,
+            ApprovedAt = CASE WHEN @VerificationStatus = 'Verified' THEN SYSUTCDATETIME() ELSE NULL END,
+            UpdatedAt = SYSUTCDATETIME()
+        OUTPUT INSERTED.*
+        WHERE TariffId = @TariffId
+      `);
+    } else {
+      upd = await reqUpd.query(`
+        UPDATE dbo.GlobalTradeFtaTariffs
+        SET VerificationStatus = @VerificationStatus,
+            UpdatedAt = SYSUTCDATETIME()
+        OUTPUT INSERTED.*
+        WHERE TariffId = @TariffId
+      `);
+    }
+
+    if (!upd.recordset?.[0]) {
+      return res.status(404).json({ success: false, message: "FTA tariff record not found." });
+    }
+
+    return res.json({
+      success: true,
+      data: upd.recordset[0],
+      message: `Tariff #${tariffId} updated to "${nextStatus}".`,
+    });
+  } catch (err) {
+    console.error("Error verifying GlobalTradeFtaTariffs row:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to update verification status." });
+  }
+});
+
+app.delete("/api/admin/global-trade-fta-tariffs/:tariffId", verifyAdminToken, async (req, res) => {
+  const tariffId = parseInt(req.params.tariffId, 10);
+  if (!tariffId || Number.isNaN(tariffId) || tariffId <= 0) {
+    return res.status(400).json({ success: false, message: "Valid TariffId is required." });
+  }
+
+  try {
+    const pool = await poolPromise;
+    if (!pool) return res.status(503).json({ success: false, message: "Database unavailable." });
+
+    const del = await pool
+      .request()
+      .input("TariffId", sql.Int, tariffId)
+      .query("DELETE FROM dbo.GlobalTradeFtaTariffs WHERE TariffId = @TariffId");
+
+    if (!del.rowsAffected?.[0]) {
+      return res.status(404).json({ success: false, message: "FTA tariff record not found." });
+    }
+    return res.json({ success: true, message: "FTA tariff record deleted." });
+  } catch (err) {
+    console.error("Error deleting GlobalTradeFtaTariffs row:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to delete FTA tariff record." });
   }
 });
 

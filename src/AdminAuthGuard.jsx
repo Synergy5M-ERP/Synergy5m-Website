@@ -19,8 +19,6 @@ export function clearAdminSession(navigate, state) {
   try {
     localStorage.removeItem('admin_token');
     localStorage.removeItem('admin_logged_in');
-    localStorage.removeItem('erp_company_logo');
-    localStorage.removeItem('erp_company_name');
   } catch {
     // Ignore storage errors
   }

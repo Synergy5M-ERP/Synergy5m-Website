@@ -5,7 +5,20 @@ import AdminLayout from "../components/AdminLayout";
 import AdminDashboardOverview from "../components/AdminDashboardOverview";
 import SubscriptionInquiriesPanel from "../components/SubscriptionInquiriesPanel";
 import GlobalTradeConnectPanel from "../components/GlobalTradeConnectPanel";
+import GlobalTradeSendProductPage from "../GlobalTradeSendProductPage";
 import AdminLogin2FA from "../components/AdminLogin2FA";
+import GlobalTradeSidebarLayout from "../components/GlobalTradeSidebarLayout";
+import GlobalTradeFtaTariffsPage from "../GlobalTradeFtaTariffsPage";
+import { validateHsCodeFormatAndChapter, searchWcoHsNomenclature, calculateFtaAmounts } from "../../services/hsnFtaValidator";
+import { assessRulesOfOrigin, calculateDetailedLandedCost } from "../utils/ftaCalculations";
+import {
+  parsePercentageFromDutyString,
+  parseDutyExpressionDetails,
+  calculateStagedPreferentialRate,
+  resolveBilateralFtaAgreement,
+  autoFetchOfficialTariff,
+  fetchEuTaricTariff,
+} from "../../services/tariffApiClient";
 
 jest.mock("sweetalert2", () => ({
   fire: jest.fn(),
@@ -15,6 +28,7 @@ const mockNavigate = jest.fn();
 
 jest.mock("react-router-dom", () => ({
   useNavigate: () => mockNavigate,
+  useParams: () => ({ id: "7" }),
 }));
 
 describe("AdminLayout & AdminDashboardOverview", () => {
@@ -73,6 +87,9 @@ describe("AdminLayout & AdminDashboardOverview", () => {
 
     fireEvent.click(screen.getByTitle("Aggregate Product"));
     expect(mockNavigate).toHaveBeenCalledWith("/admin/products/add");
+
+    fireEvent.click(screen.getByTitle("Global Trade Connect"));
+    expect(mockNavigate).toHaveBeenCalledWith("/admin/global-trade-connect");
 
     fireEvent.click(screen.getByTitle("Log out"));
     expect(onLogout).toHaveBeenCalled();
@@ -401,23 +418,12 @@ describe("AdminLayout & AdminDashboardOverview", () => {
     });
   });
 
-  test("replaces sidebar brand mark with custom company logo after login when branding API returns one", async () => {
+  test("keeps AdminLayout sidebar branded as Synergy 5M without calling /api/erp/company-branding", () => {
     const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-    const payload = btoa(JSON.stringify({ username: "tenant@acme.com", role: "admin" }));
+    const payload = btoa(JSON.stringify({ username: "sales@synergy5m.com", role: "admin" }));
     localStorage.setItem("admin_token", `${header}.${payload}.sig`);
 
-    global.fetch = jest.fn(() =>
-      Promise.resolve({
-        ok: true,
-        status: 200,
-        json: () =>
-          Promise.resolve({
-            success: true,
-            companyName: "Acme Plastics Ltd",
-            companyLogo: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
-          }),
-      })
-    );
+    global.fetch = jest.fn();
 
     render(
       <AdminLayout title="Dashboard" activeKey="dashboard" onLogout={jest.fn()}>
@@ -425,10 +431,11 @@ describe("AdminLayout & AdminDashboardOverview", () => {
       </AdminLayout>
     );
 
-    await waitFor(() => {
-      expect(screen.getByAltText("Acme Plastics Ltd")).toBeInTheDocument();
-    });
-    expect(screen.getByText("Acme Plastics Ltd")).toBeInTheDocument();
+    expect(screen.getByText("Synergy 5M")).toBeInTheDocument();
+    expect(screen.getByText("S5")).toBeInTheDocument();
+    expect(global.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining("/api/erp/company-branding")
+    );
   });
 
   test("GlobalTradeConnectPanel lists registrations, inspects detail, updates verification status, sends reply email, and deletes", async () => {
@@ -539,6 +546,96 @@ describe("AdminLayout & AdminDashboardOverview", () => {
           json: () => Promise.resolve({ success: true, message: "Email sent." }),
         });
       }
+      if (url.startsWith("/api/admin/global-trade-registrations/7/matching-sellers")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              enteredCountries: ["UAE", "Vietnam"],
+              indianRecipients: [
+                {
+                  targetKey: "pv:11",
+                  sourceTable: "VendorDirectory",
+                  companyName: "Bharat Plastics Pvt Ltd",
+                  email: "exports@bharatplastics.in",
+                  country: "India",
+                  category: "Polymers",
+                  matchesEnteredCountry: false,
+                },
+              ],
+              internationalRecipients: [
+                {
+                  targetKey: "gtc:19",
+                  sourceTable: "GlobalTrade",
+                  companyName: "Gulf Resin Traders LLC",
+                  email: "sales@gulfresin.ae",
+                  country: "UAE",
+                  category: "Polymers",
+                  matchesEnteredCountry: true,
+                },
+              ],
+              recipients: [
+                {
+                  targetKey: "gtc:19",
+                  sourceTable: "GlobalTrade",
+                  companyName: "Gulf Resin Traders LLC",
+                  email: "sales@gulfresin.ae",
+                  country: "UAE",
+                },
+              ],
+            }),
+        });
+      }
+      if (url === "/api/admin/global-trade-connect/validate-hsn-fta" && opts.method === "POST") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              tariffTableExists: true,
+              results: [
+                {
+                  productId: 101,
+                  productName: "PVC Resin K67",
+                  validation: {
+                    isValid: true,
+                    normalizedHs6: "390410",
+                    chapter: "39",
+                    chapterTitle: "Plastics and articles thereof",
+                    hsDescription: "Vinyl chloride polymers; poly(vinyl chloride)",
+                    issues: [],
+                  },
+                  matchedTariffs: [
+                    {
+                      TariffId: 1,
+                      HsCode: "390410",
+                      HsDescription: "PVC Polymer",
+                      FtaAgreement: "India-UAE CEPA",
+                      NormalDutyPct: 5,
+                      PreferentialFtaPct: 0,
+                      OriginRule: "CTH + 40% RVC",
+                    },
+                  ],
+                },
+              ],
+            }),
+        });
+      }
+      if (url === "/api/admin/global-trade-registrations/7/send-product-details" && opts.method === "POST") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              sentCount: 1,
+              message: "Product details dispatched to 1 seller/counterparty email(s).",
+            }),
+        });
+      }
       if (url === "/api/admin/global-trade-registrations/7" && opts.method === "DELETE") {
         return Promise.resolve({
           ok: true,
@@ -587,7 +684,17 @@ describe("AdminLayout & AdminDashboardOverview", () => {
       );
     });
 
-    // Delete Registration
+    // Clicking Send Product Details navigates to dedicated two-column India / International dispatch page
+    fireEvent.click(screen.getByRole("button", { name: /Send Product Details/i }));
+    expect(mockNavigate).toHaveBeenCalledWith(
+      "/admin/global-trade-connect/7/send-product-details"
+    );
+
+    // Re-open detail modal to verify Delete Registration still works
+    fireEvent.click(screen.getByRole("button", { name: /View/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Delete Registration/i })).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByRole("button", { name: /Delete Registration/i }));
     await waitFor(() => {
       expect(global.fetch).toHaveBeenCalledWith(
@@ -595,5 +702,611 @@ describe("AdminLayout & AdminDashboardOverview", () => {
         expect.objectContaining({ method: "DELETE" })
       );
     });
+  });
+
+  test("GlobalTradeSendProductPage renders Indian and International sides with dedicated Send Email buttons", async () => {
+    const sampleDetail = {
+      registration: {
+        RegistrationId: 7,
+        ReferenceId: "GTC-778899",
+        CompanyLegalName: "Deccan Polymers Pvt Ltd",
+        CountryOfRegistration: "India",
+        BusinessCategories: "Manufacturer, Exporter",
+        VerificationStatus: "Company Verified",
+        CommercialTermsJson: JSON.stringify({ currency: "USD", incoterms: ["FOB", "CIF"] }),
+      },
+      products: [
+        {
+          ProductId: 101,
+          ProductName: "PVC Resin K67",
+          ProductCategory: "Polymers",
+          HsCode: "390410",
+        },
+      ],
+    };
+
+    global.fetch = jest.fn((url, opts = {}) => {
+      if (url.startsWith("/api/admin/global-trade-registrations?")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              data: [sampleDetail.registration],
+              pagination: { totalRecords: 1, totalPages: 1, currentPage: 1, limit: 100 },
+            }),
+        });
+      }
+      if (url === "/api/admin/global-trade-registrations/7" && (!opts.method || opts.method === "GET")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ success: true, data: sampleDetail }),
+        });
+      }
+      if (url.startsWith("/api/admin/global-trade-registrations/7/matching-sellers")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              enteredCountries: ["UAE", "Vietnam"],
+              indianRecipients: [
+                {
+                  targetKey: "pv:11",
+                  sourceTable: "VendorDirectory",
+                  companyName: "Bharat Plastics Pvt Ltd",
+                  email: "exports@bharatplastics.in",
+                  country: "India",
+                  category: "Polymers",
+                  matchesEnteredCountry: false,
+                },
+              ],
+              internationalRecipients: [
+                {
+                  targetKey: "gtc:19",
+                  sourceTable: "GlobalTrade",
+                  companyName: "Gulf Resin Traders LLC",
+                  email: "sales@gulfresin.ae",
+                  country: "UAE",
+                  category: "Polymers",
+                  matchesEnteredCountry: true,
+                },
+              ],
+            }),
+        });
+      }
+      if (url === "/api/admin/global-trade-connect/validate-hsn-fta" && opts.method === "POST") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              tariffTableExists: true,
+              results: [
+                {
+                  productId: 101,
+                  productName: "PVC Resin K67",
+                  validation: {
+                    isValid: true,
+                    normalizedHs6: "390410",
+                    chapter: "39",
+                    chapterTitle: "Plastics and articles thereof",
+                    hsDescription: "Vinyl chloride polymers; poly(vinyl chloride)",
+                    issues: [],
+                  },
+                  matchedTariffs: [
+                    {
+                      TariffId: 1,
+                      HsCode: "390410",
+                      HsDescription: "PVC Polymer",
+                      FtaAgreement: "India-UAE CEPA",
+                      NormalDutyPct: 5,
+                      PreferentialFtaPct: 0,
+                      OriginRule: "CTH + 40% RVC",
+                    },
+                  ],
+                },
+              ],
+            }),
+        });
+      }
+      if (url === "/api/admin/global-trade-registrations/7/send-product-details" && opts.method === "POST") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              sentCount: 1,
+              message: "Product details dispatched to 1 seller/counterparty email(s).",
+            }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) });
+    });
+
+    render(<GlobalTradeSendProductPage />);
+
+    await waitFor(
+      () => {
+        expect(screen.getByText("Bharat Plastics Pvt Ltd")).toBeInTheDocument();
+        expect(screen.getByText("Gulf Resin Traders LLC")).toBeInTheDocument();
+        expect(global.fetch).toHaveBeenCalledWith(
+          "/api/admin/global-trade-connect/validate-hsn-fta",
+          expect.objectContaining({ method: "POST" })
+        );
+      },
+      { timeout: 5000 }
+    );
+
+    // Send on International side (pre-checked entered country match gtc:19)
+    fireEvent.click(screen.getByRole("button", { name: /Send Email \(International\)/i }));
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        "/api/admin/global-trade-registrations/7/send-product-details",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
+    const intlCall = global.fetch.mock.calls.find(
+      ([u]) => u === "/api/admin/global-trade-registrations/7/send-product-details"
+    );
+    const intlBody = JSON.parse(intlCall[1].body);
+    expect(intlBody.productIds).toEqual([101]);
+    expect(intlBody.recipientKeys).toEqual(["gtc:19"]);
+    expect(intlBody.sideLabel).toBe("International");
+    expect(intlBody.ftaDetails[0]).toEqual(
+      expect.objectContaining({
+        productId: 101,
+        hsCode: "390410",
+        ftaAgreement: "India-UAE CEPA",
+        normalDutyPct: "5",
+        preferentialFtaPct: "0",
+      })
+    );
+
+    // Select Indian counterparty and click Send Email (India)
+    fireEvent.click(screen.getByLabelText("Select Indian seller Bharat Plastics Pvt Ltd"));
+    fireEvent.click(screen.getByRole("button", { name: /Send Email \(India\)/i }));
+    await waitFor(() => {
+      const postCalls = global.fetch.mock.calls.filter(
+        ([u]) => u === "/api/admin/global-trade-registrations/7/send-product-details"
+      );
+      expect(postCalls.length).toBe(2);
+      const indBody = JSON.parse(postCalls[1][1].body);
+      expect(indBody.recipientKeys).toEqual(["pv:11"]);
+      expect(indBody.targetCountries).toEqual(["India"]);
+      expect(indBody.sideLabel).toBe("India");
+    });
+  });
+
+  test("GlobalTradeSidebarLayout renders isolated Global Trade sidebar items (Vendor List, Send Enquiry, Admin Panel)", () => {
+    render(
+      <GlobalTradeSidebarLayout title="Global Trade Connect — Vendor List" activeKey="vendors">
+        <div>Vendor Table Body</div>
+      </GlobalTradeSidebarLayout>
+    );
+
+    expect(screen.getByText("Vendor List")).toBeInTheDocument();
+    expect(screen.getByText("Send Enquiry")).toBeInTheDocument();
+    expect(screen.getByText("Admin Panel")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTitle("Send Enquiry"));
+    expect(mockNavigate).toHaveBeenCalledWith("/admin/global-trade-connect/send-enquiry");
+
+    fireEvent.click(screen.getByTitle("Admin Panel"));
+    expect(mockNavigate).toHaveBeenCalledWith("/admin");
+  });
+
+  test("hsnFtaValidator validates WCO HS chapters, rejects invalid/dummy codes, and calculates FTA savings", () => {
+    const valid = validateHsCodeFormatAndChapter("390410", "39041000");
+    expect(valid.isValid).toBe(true);
+    expect(valid.chapter).toBe("39");
+
+    const reservedCh = validateHsCodeFormatAndChapter("770100");
+    expect(reservedCh.isValid).toBe(false);
+    expect(reservedCh.issues[0]).toMatch(/Chapter 77 is reserved/i);
+
+    const dummy = validateHsCodeFormatAndChapter("123456");
+    expect(dummy.isValid).toBe(false);
+
+    const fakeInk = validateHsCodeFormatAndChapter("567567", "", { productName: "ink" });
+    expect(fakeInk.isValid).toBe(false);
+    expect(fakeInk.issues.join(" ")).toMatch(/Heading 5675 does not exist/i);
+    expect(fakeInk.suggestions.some((s) => s.hsCode === "321511")).toBe(true);
+
+    const mismatchInk = validateHsCodeFormatAndChapter("560121", "", { productName: "ink" });
+    expect(mismatchInk.isValid).toBe(true);
+    expect(mismatchInk.warnings.length).toBeGreaterThan(0);
+
+    const realInk = validateHsCodeFormatAndChapter("321511", "", { productName: "ink" });
+    expect(realInk.isValid).toBe(true);
+    expect(realInk.warnings.length).toBe(0);
+
+    const maMatches = searchWcoHsNomenclature("ma", 10);
+    expect(maMatches.length).toBeGreaterThan(0);
+    expect(maMatches.every((m) => /^\d{6}$/.test(m.hsCode) && m.description.toLowerCase().includes("ma"))).toBe(true);
+
+    // 8-digit ITC-HS / national tariff code search & validation preserves full 8 digits
+    const eightDigitCheck = validateHsCodeFormatAndChapter("39041090");
+    expect(eightDigitCheck.isValid).toBe(true);
+    expect(eightDigitCheck.normalizedHs6).toBe("390410");
+    expect(eightDigitCheck.normalizedHs8).toBe("39041090");
+
+    const eightDigitSearch = searchWcoHsNomenclature("39041090", 5);
+    expect(eightDigitSearch.length).toBe(1);
+    expect(eightDigitSearch[0].hsCode).toBe("39041090");
+    expect(eightDigitSearch[0].parentHs6).toBe("390410");
+
+    const calc = calculateFtaAmounts({
+      customsValue: 100000,
+      normalDutyPct: 5,
+      preferentialFtaPct: 0,
+    });
+    expect(calc.hasCalculatedAmounts).toBe(true);
+    expect(calc.normalDutyAmount).toBe(5000);
+    expect(calc.ftaDutyAmount).toBe(0);
+    expect(calc.ftaSavingsAmount).toBe(5000);
+
+    expect(parsePercentageFromDutyString("6.5%")).toBe(6.5);
+    expect(parsePercentageFromDutyString("Free")).toBe(0);
+    expect(parsePercentageFromDutyString("$1.20/kg")).toBeNull();
+
+    // Parse EU TARIC Specific & Compound Duty expressions (e.g. France 11081200 Maize starch)
+    const specDuty = parseDutyExpressionDetails("166.00 EUR / 1000 kg");
+    expect(specDuty.dutyCalculationType).toBe("Specific (Per Unit)");
+    expect(specDuty.specificAmount).toBe(166);
+    expect(specDuty.adValoremPct).toBe(0);
+
+    const compDuty = parseDutyExpressionDetails("6.5% + 12.00 EUR / 100 kg");
+    expect(compDuty.dutyCalculationType).toBe("Compound");
+    expect(compDuty.adValoremPct).toBe(6.5);
+    expect(compDuty.specificAmount).toBe(12);
+
+    // Bidirectional bilateral India FTA corridor resolution (e.g. uae -> India AND India -> uae)
+    const uaeToIndia = resolveBilateralFtaAgreement("uae", "India");
+    expect(uaeToIndia.exportCanonical).toBe("UAE");
+    expect(uaeToIndia.importCanonical).toBe("India");
+    expect(uaeToIndia.ftaAgreement).toBe("India-UAE CEPA");
+    expect(uaeToIndia.isOperational).toBe(true);
+    expect(uaeToIndia.sourceReference).toMatch(/India-UAE CEPA/i);
+
+    const indiaToAus = resolveBilateralFtaAgreement("India", "australia");
+    expect(indiaToAus.ftaAgreement).toBe("India-Australia ECTA");
+  });
+
+  test("GlobalTradeFtaTariffsPage shows connector status and auto-fills form via Official API Auto-Fetch", async () => {
+    global.fetch = jest.fn((url) => {
+      if (url === "/api/admin/global-trade-fta-tariffs/connectors") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              connectors: {
+                usitcHts: { active: true },
+                ukTradeTariff: { active: true },
+                euTaric: { active: true },
+                wtoTimeseries: { active: false },
+              },
+            }),
+        });
+      }
+      if (url.startsWith("/api/admin/global-trade-connect/search-hs")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              results: [
+                {
+                  hsCode: "100590",
+                  description: "Cereals; maize (corn), other than seed",
+                  chapter: "10",
+                },
+                {
+                  hsCode: "080450",
+                  description: "Fruit, edible; guavas, mangoes and mangosteens",
+                  chapter: "08",
+                },
+              ],
+            }),
+        });
+      }
+      if (url.startsWith("/api/admin/global-trade-fta-tariffs/auto-fetch")) {
+        const isGermany = url.includes("importCountry=Germany");
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              data: isGermany
+                ? {
+                    hsCode: "392020",
+                    hsDescription: "Biaxially oriented polypropylene film",
+                    exportCountry: "India",
+                    importCountry: "Germany",
+                    normalDutyPct: 6.5,
+                    preferentialFtaPct: 3,
+                    ftaAgreement: "EU GSP - General arrangements",
+                    originRule: "EU GSP Rules of Origin & REX / CoO apply",
+                    sourceReference: "EU TARIC API (via GOV.UK /xi/api/v2)",
+                    apiUsed: "EU TARIC API (via GOV.UK /xi/api/v2)",
+                    note: "EU TARIC CN 3920202150: MFN 6.50 %, Preferential: 3%.",
+                  }
+                : {
+                    hsCode: "390410",
+                    hsDescription: "Poly(vinyl chloride), not mixed with any other substances",
+                    exportCountry: "India",
+                    importCountry: "USA",
+                    normalDutyPct: 6.5,
+                    preferentialFtaPct: 0,
+                    ftaAgreement: "US HTS Special",
+                    originRule: "US HTS Rules of Origin",
+                    sourceReference: "USITC HTS REST API",
+                    apiUsed: "USITC HTS REST API",
+                    note: "USITC HTS general rate: 6.5%.",
+                  },
+            }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ success: true, tableMissing: false, data: [] }),
+      });
+    });
+
+    render(<GlobalTradeFtaTariffsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/USITC HTS API \(USA\)/i)).toBeInTheDocument();
+      expect(screen.getByText(/EU Access2Markets \/ TARIC API \(EU27\)/i)).toBeInTheDocument();
+      expect(screen.getByText(/India \(ICEGATE \/ Indian Trade Portal Ref\)/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/HS \/ CN \/ TARIC Code \(6\/8\/10 digits\)/i), {
+      target: { value: "ma" },
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: /Cereals; maize \(corn\)/i })).toBeInTheDocument();
+    });
+    fireEvent.mouseDown(screen.getByRole("option", { name: /Cereals; maize \(corn\)/i }));
+    expect(screen.getByLabelText(/HS \/ CN \/ TARIC Code \(6\/8\/10 digits\)/i).value).toBe("100590");
+
+    fireEvent.change(screen.getByLabelText(/HS \/ CN \/ TARIC Code \(6\/8\/10 digits\)/i), {
+      target: { value: "390410" },
+    });
+    const importCountryBox = screen.getByLabelText(/Import Country \*/i);
+    fireEvent.focus(importCountryBox);
+    fireEvent.change(importCountryBox, {
+      target: { value: "United States" },
+    });
+    // Searchable dropdown should display matching option with API tag
+    expect(screen.getByRole("option", { name: /United States/i })).toBeInTheDocument();
+    fireEvent.mouseDown(screen.getByRole("option", { name: /United States/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: /Auto-Fetch Official API/i }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/HS Description/i).value).toBe(
+        "Poly(vinyl chloride), not mixed with any other substances"
+      );
+      expect(screen.getByLabelText(/Current Customs Duty \(MFN %\)/i).value).toBe("6.5");
+      expect(screen.getByLabelText(/Duty After FTA Applied \(%\)/i).value).toBe("0");
+    });
+
+    // Switching Import Country to Germany clears old USA fields and auto-fetches EU TARIC rates
+    fireEvent.change(screen.getByLabelText(/HS \/ CN \/ TARIC Code \(6\/8\/10 digits\)/i), {
+      target: { value: "392020" },
+    });
+    fireEvent.change(screen.getByLabelText(/Import Country \*/i), {
+      target: { value: "Germany" },
+    });
+
+    await waitFor(
+      () => {
+        expect(screen.getByLabelText(/FTA Agreement \*/i).value).toBe(
+          "EU GSP - General arrangements"
+        );
+        expect(screen.getByLabelText(/Duty After FTA Applied \(%\)/i).value).toBe("3");
+      },
+      { timeout: 2500 }
+    );
+
+    // Extra audit/effective fields remain absent from default essential form
+    expect(screen.queryByLabelText(/Expected Import Date/i)).not.toBeInTheDocument();
+
+    // Live Duty Savings & Landed Cost Calculator automatically computes savings from fetched rates
+    expect(screen.getByText(/Potential Customs Duty Savings:/i)).toBeInTheDocument();
+  });
+
+  test("assessRulesOfOrigin and calculateDetailedLandedCost enforce domain compliance rules", () => {
+    const eligible = assessRulesOfOrigin({
+      ruleType: "CTH + RVC Combined",
+      rvcFormula: "Build-Down",
+      rvcThresholdPct: 40,
+      productHsCode: "392020",
+      fobValue: 1000,
+      nonOriginatingCost: 500,
+      nonOriginatingHsCodes: "271019",
+      cooAvailable: true,
+      agreementOperational: true,
+    });
+    expect(eligible.outcome).toBe("Likely Eligible");
+    expect(eligible.rvcPct).toBe(50);
+
+    const sameHeading = assessRulesOfOrigin({
+      ruleType: "CTH + RVC Combined",
+      rvcThresholdPct: 40,
+      productHsCode: "392020",
+      fobValue: 1000,
+      nonOriginatingCost: 200,
+      nonOriginatingHsCodes: "392099",
+      cooAvailable: true,
+      agreementOperational: true,
+    });
+    expect(sameHeading.outcome).toBe("Not Eligible");
+
+    const notOperational = assessRulesOfOrigin({
+      ruleType: "Wholly Obtained (WO)",
+      whollyObtained: true,
+      cooAvailable: true,
+      agreementOperational: false,
+    });
+    expect(notOperational.outcome).toBe("Manual Review Required");
+
+    const landed = calculateDetailedLandedCost({
+      customsValue: 100000,
+      normalDutyPct: 6.5,
+      preferentialFtaPct: 3,
+      additionalDutiesPct: 1,
+      importVatPct: 19,
+    });
+    expect(landed.hasCalculated).toBe(true);
+    expect(landed.normalCustomsDuty).toBe(6500);
+    expect(landed.preferentialFtaDuty).toBe(3000);
+    expect(landed.potentialDutySavings).toBe(3500);
+    expect(landed.additionalDuties).toBe(1000);
+    expect(landed.importVatWithoutFta).toBe(20425);
+    expect(landed.importVatWithFta).toBe(19760);
+    expect(landed.totalSavingsIncludingVat).toBe(4165);
+  });
+
+  test("autoFetchOfficialTariff returns official Indian portal links for India imports and EU Access2Markets link (not gov.uk) for EU imports", async () => {
+    const prevWtoKey = process.env.WTO_API_KEY;
+    delete process.env.WTO_API_KEY;
+    const axios = require("axios");
+    let getSpy;
+    try {
+      const uaeToIndia = await autoFetchOfficialTariff({
+        hsCode: "390410",
+        exportCountry: "UAE",
+        importCountry: "India",
+      });
+      expect(uaeToIndia.ok).toBe(true);
+      expect(uaeToIndia.data.ftaAgreement).toBe("India-UAE CEPA");
+      expect(uaeToIndia.data.sourceUrl).toBe("https://indiantradeportal.in/");
+      expect(uaeToIndia.data.sourceUrl).not.toContain(".gov.uk");
+      expect(uaeToIndia.data.normalDutyPct).toBeNull();
+
+      const usToIndia = await autoFetchOfficialTariff({
+        hsCode: "847130",
+        exportCountry: "USA",
+        importCountry: "India",
+      });
+      expect(usToIndia.ok).toBe(true);
+      expect(usToIndia.data.sourceUrl).toBe("https://www.icegate.gov.in/Webappl/index.jsp");
+      expect(usToIndia.data.sourceUrl).not.toContain(".gov.uk");
+
+      getSpy = jest.spyOn(axios, "get").mockImplementation(async (url) => {
+        if (String(url).includes("/headings/1108")) {
+          return {
+            data: {
+              included: [
+                {
+                  type: "commodity",
+                  attributes: { declarable: true, goods_nomenclature_item_id: "1108120000", description: "Maize (corn) starch" },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          data: {
+            data: { attributes: { description: "Maize (corn) starch" } },
+            included: [
+              { type: "measure", relationships: { measure_type: { data: { id: "103" } }, geographical_area: { data: { id: "1011" } }, duty_expression: { data: { id: "d1" } } } },
+              { type: "duty_expression", id: "d1", attributes: { base: "166.00 EUR / 1000 kg" } },
+              { type: "geographical_area", id: "1011", attributes: { description: "ERGA OMNES" } },
+            ],
+          },
+        };
+      });
+
+      const euRes = await fetchEuTaricTariff("11081200", "India", "France", "India", "2026-12-24");
+      expect(euRes.sourceName).toBe("European Commission Access2Markets / EU TARIC");
+      expect(euRes.sourceUrl).toBe(
+        "https://trade.ec.europa.eu/access-to-markets/en/results?product=110812&origin=IN&destination=FR"
+      );
+      expect(euRes.sourceUrl).not.toContain(".gov.uk");
+      expect(euRes.specificDutyText).toBe("166.00 EUR / 1000 kg");
+      // Never convert Specific-only duty data to 0%
+      expect(euRes.normalDutyPct).toBeNull();
+      expect(euRes.preferentialFtaPct).toBeNull();
+      expect(Array.isArray(euRes.matchedCommodities)).toBe(true);
+      expect(euRes.matchedCommodities.length).toBe(1);
+
+      const hs10Check = validateHsCodeFormatAndChapter("3920202150");
+      expect(hs10Check.isValid).toBe(true);
+      expect(hs10Check.normalizedHs10).toBe("3920202150");
+
+      const hs6Check = validateHsCodeFormatAndChapter("392020");
+      expect(hs6Check.isValid).toBe(true);
+      expect(hs6Check.precisionWarning).toMatch(/8\/10-digit/i);
+
+      // India -> UAE CEPA Annex 2B check (must NOT use India Notification 22/2022-Customs or fake 0%)
+      const inToUae = await autoFetchOfficialTariff({
+        hsCode: "390410",
+        exportCountry: "India",
+        importCountry: "UAE",
+        asOfDate: "2026-12-24",
+      });
+      expect(inToUae.ok).toBe(true);
+      expect(inToUae.data.ftaAgreement).toBe("India-UAE CEPA");
+      expect(inToUae.data.sourceAgency).toBe("UAE Ministry of Economy (MOEC)");
+      expect(inToUae.data.sourceUrl).toBe("https://tradestatfta.moec.gov.ae/");
+      expect(inToUae.data.sourceReference).toMatch(/Annex 2B/i);
+      expect(inToUae.data.sourceReference).not.toMatch(/22\/2022/i);
+      expect(inToUae.data.normalDutyPct).toBeNull();
+      expect(inToUae.data.preferentialFtaPct).toBeNull();
+      expect(inToUae.data.verificationStatus).toBe("Pending Verification");
+      expect(inToUae.data.stageDiagnostics.hsClassification.status).toBe("ok");
+      expect(inToUae.data.stageDiagnostics.agreementMatching.status).toBe("ok");
+      expect(inToUae.data.stageDiagnostics.tariffLookup.status).toBe("unavailable");
+
+      // Staging schedule calculations
+      expect(
+        calculateStagedPreferentialRate({
+          baseMfnRate: 5,
+          stagingCategory: "Category A (Immediate Elimination)",
+          agreementEifDate: "2022-05-01",
+          expectedImportDate: "2026-12-24",
+        }).preferentialRate
+      ).toBe(0);
+      expect(
+        calculateStagedPreferentialRate({
+          baseMfnRate: 5,
+          stagingCategory: "Category C (5-Year)",
+          agreementEifDate: "2022-05-01",
+          expectedImportDate: "2024-06-01",
+        }).preferentialRate
+      ).toBe(2);
+      expect(
+        calculateStagedPreferentialRate({
+          baseMfnRate: 5,
+          stagingCategory: "Excluded",
+          agreementEifDate: "2022-05-01",
+          expectedImportDate: "2026-12-24",
+        }).preferentialRate
+      ).toBe(5);
+      expect(
+        calculateStagedPreferentialRate({
+          baseMfnRate: null,
+          stagingCategory: "Category A",
+          agreementEifDate: "2022-05-01",
+          expectedImportDate: "2026-12-24",
+        }).preferentialRate
+      ).toBeNull();
+    } finally {
+      if (getSpy) getSpy.mockRestore();
+      if (prevWtoKey !== undefined) process.env.WTO_API_KEY = prevWtoKey;
+    }
   });
 });

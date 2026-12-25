@@ -20,6 +20,9 @@ import SupplyOffersHub from './SupplyOffersHub';
 import SupplyOfferViewPage from './SupplyOfferViewPage';
 // eslint-disable-next-line no-unused-vars
 import BuyerOfferViewPage from './BuyerOfferViewPage';
+import GlobalTradeHub from './GlobalTradeHub';
+import GlobalTradeSendProductPage from './GlobalTradeSendProductPage';
+import GlobalTradeFtaTariffsPage from './GlobalTradeFtaTariffsPage';
 import { DpdpStandalonePage } from './components/DpdpCompliance';
 import NotFound404Page from './components/NotFound404Page';
 
@@ -150,6 +153,48 @@ function App() {
             <Route path="/buyer/offer/:allocationId" element={<BuyerOfferViewPage />} />
             <Route path="/buyer-offer/:allocationId" element={<BuyerOfferViewPage />} />
             <Route path="/buyer/offer" element={<BuyerOfferViewPage />} />
+
+            {/* Protected Admin Global Trade Connect Routes (dedicated sidebar workspace) */}
+            <Route
+              path="/admin/global-trade-connect"
+              element={
+                <AdminAuthGuard>
+                  <GlobalTradeHub />
+                </AdminAuthGuard>
+              }
+            />
+            <Route
+              path="/admin/global-trade-connect/vendors"
+              element={
+                <AdminAuthGuard>
+                  <GlobalTradeHub />
+                </AdminAuthGuard>
+              }
+            />
+            <Route
+              path="/admin/global-trade-connect/send-enquiry"
+              element={
+                <AdminAuthGuard>
+                  <GlobalTradeSendProductPage />
+                </AdminAuthGuard>
+              }
+            />
+            <Route
+              path="/admin/global-trade-connect/:id/send-product-details"
+              element={
+                <AdminAuthGuard>
+                  <GlobalTradeSendProductPage />
+                </AdminAuthGuard>
+              }
+            />
+            <Route
+              path="/admin/global-trade-connect/fta-tariffs"
+              element={
+                <AdminAuthGuard>
+                  <GlobalTradeFtaTariffsPage />
+                </AdminAuthGuard>
+              }
+            />
 
             {/* DPDP Act 2023 Legal & Data Principal Rights Routes */}
             <Route path="/privacy-policy" element={<DpdpStandalonePage initialTab="privacy" />} />
