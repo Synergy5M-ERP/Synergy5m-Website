@@ -94,6 +94,65 @@ router.get('/api/vendors', verifyAdminToken, async (req, res) => {
     }
 });
 
+/**
+ * Update a specific vendor's Email in dbo.Potential_Vendor
+ */
+router.patch('/api/vendors/:id/email', verifyAdminToken, async (req, res) => {
+    const vendorId = parseInt(req.params.id, 10);
+    if (!vendorId || Number.isNaN(vendorId) || vendorId <= 0) {
+        return res.status(400).json({ success: false, message: 'Valid vendor ID is required.' });
+    }
+
+    const newEmail = String(req.body?.newEmail || '').trim();
+    if (!newEmail || newEmail.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) {
+        return res.status(400).json({ success: false, message: 'Please enter a valid new email address.' });
+    }
+
+    try {
+        const pool = await poolPromise;
+        if (!pool) return res.status(503).json({ success: false, message: 'Database connection unavailable.' });
+
+        const existingRes = await pool
+            .request()
+            .input('Id', sql.Int, vendorId)
+            .query('SELECT Id, Company_Name, Email, industry, Category FROM [dbo].[Potential_Vendor] WHERE Id = @Id');
+
+        const existing = existingRes.recordset?.[0];
+        if (!existing) {
+            return res.status(404).json({ success: false, message: 'Vendor record not found in Potential_Vendor.' });
+        }
+
+        const oldEmail = String(existing.Email || '').trim();
+        if (oldEmail && oldEmail === newEmail) {
+            return res.status(400).json({ success: false, message: 'New email is identical to the existing email address.' });
+        }
+
+        const updRes = await pool
+            .request()
+            .input('Id', sql.Int, vendorId)
+            .input('NewEmail', sql.NVarChar(255), newEmail)
+            .query(`
+                UPDATE [dbo].[Potential_Vendor]
+                SET Email = @NewEmail
+                OUTPUT INSERTED.Id, INSERTED.Company_Name, INSERTED.Email, INSERTED.industry, INSERTED.Category
+                WHERE Id = @Id
+            `);
+
+        const updated = updRes.recordset?.[0] || { ...existing, Email: newEmail };
+        return res.json({
+            success: true,
+            message: `Updated email for ${updated.Company_Name} from ${oldEmail || 'N/A'} to ${updated.Email}.`,
+            data: {
+                ...updated,
+                oldEmail,
+            },
+        });
+    } catch (err) {
+        console.error('Vendor email update error:', err);
+        return res.status(500).json({ success: false, message: 'Database error while updating vendor email.' });
+    }
+});
+
 // Endpoint to fetch unique Industries and Categories for dropdown filters
 router.get('/api/vendor-filters', verifyAdminToken, async (req, res) => {
     try {

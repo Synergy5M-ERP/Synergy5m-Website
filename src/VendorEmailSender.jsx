@@ -14,11 +14,11 @@ const IconSearch = (props) => (
   </svg>
 );
 
-const IconTemplate = (props) => (
-  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" {...props}>
-    <path d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
+// const IconTemplate = (props) => (
+//   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" {...props}>
+//     <path d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+//   </svg>
+// );
 
 const INITIAL_EMAIL_TEMPLATE = `<p>Hi <strong>{{Contact_Person}}</strong>,</p>
 <p>We’re pleased to inform you that the new functionality has been successfully implemented for <strong>{{Company_Name}}</strong>.<br>
@@ -51,6 +51,16 @@ export default function VendorEmailSender() {
   const [showTemplateModal, setShowTemplateModal] = useState(false);
   const [templateNameInput, setTemplateNameInput] = useState('');
   const [showTemplateDrawer, setShowTemplateDrawer] = useState(false);
+
+  // Vendor Email Update Window States
+  const [showVendorEmailManager, setShowVendorEmailManager] = useState(false);
+  const [manageVendors, setManageVendors] = useState([]);
+  const [manageLoading, setManageLoading] = useState(false);
+  const [manageSearch, setManageSearch] = useState('');
+  const [editingVendor, setEditingVendor] = useState(null);
+  const [newEmailInput, setNewEmailInput] = useState('');
+  const [emailUpdateSaving, setEmailUpdateSaving] = useState(false);
+  const [emailUpdateFeedback, setEmailUpdateFeedback] = useState(null);
 
   const [attachmentFile, setAttachmentFile] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -243,6 +253,95 @@ export default function VendorEmailSender() {
     setStatusMessage({ type: 'success', text: `Loaded template: "${tmpl.name}"` });
   };
 
+  const openVendorEmailManager = async () => {
+    setShowVendorEmailManager(true);
+    setEditingVendor(null);
+    setNewEmailInput('');
+    setManageSearch('');
+    setEmailUpdateFeedback(null);
+    setManageLoading(true);
+    try {
+      const res = await fetch('/api/vendors', { credentials: 'include', headers: getAuthHeaders() });
+      if (res.status === 401 || res.status === 403) {
+        handleAuthError(res.status, navigate);
+        return;
+      }
+      const data = await res.json();
+      if (data.success) {
+        setManageVendors(Array.isArray(data.data) ? data.data : []);
+      }
+    } catch (err) {
+      console.error('Error loading all vendors for email edit:', err);
+      setEmailUpdateFeedback({ type: 'error', text: 'Failed to load vendors list.' });
+    } finally {
+      setManageLoading(false);
+    }
+  };
+
+  const handleOpenEditVendorEmail = (vendor) => {
+    setEditingVendor(vendor);
+    setNewEmailInput('');
+    setEmailUpdateFeedback(null);
+  };
+
+  const handleUpdateVendorEmailSubmit = async (e) => {
+    e.preventDefault();
+    if (!editingVendor) return;
+    const cleanNew = newEmailInput.trim();
+    if (!cleanNew || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNew)) {
+      setEmailUpdateFeedback({ type: 'error', text: 'Please enter a valid new email address.' });
+      return;
+    }
+
+    setEmailUpdateSaving(true);
+    setEmailUpdateFeedback(null);
+    try {
+      const res = await fetch(`/api/vendors/${editingVendor.Id}/email`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({ newEmail: cleanNew }),
+      });
+      if (res.status === 401 || res.status === 403) {
+        handleAuthError(res.status, navigate);
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setEmailUpdateFeedback({ type: 'error', text: data.message || 'Could not update vendor email.' });
+        return;
+      }
+
+      const updatedVendor = data.data || { ...editingVendor, Email: cleanNew };
+      setManageVendors((prev) =>
+        prev.map((v) => (v.Id === editingVendor.Id ? { ...v, Email: updatedVendor.Email } : v))
+      );
+      setVendors((prev) =>
+        prev.map((v) => (v.Id === editingVendor.Id ? { ...v, Email: updatedVendor.Email } : v))
+      );
+      setEditingVendor(null);
+      setNewEmailInput('');
+      setEmailUpdateFeedback({ type: 'success', text: data.message || `Email updated to ${updatedVendor.Email}.` });
+      setStatusMessage({ type: 'success', text: data.message || `Email updated for ${editingVendor.Company_Name}.` });
+    } catch (err) {
+      console.error('Network error updating vendor email:', err);
+      setEmailUpdateFeedback({ type: 'error', text: 'Network error while updating vendor email.' });
+    } finally {
+      setEmailUpdateSaving(false);
+    }
+  };
+
+  const filteredManageVendors = manageVendors.filter((v) => {
+    const q = manageSearch.trim().toLowerCase();
+    if (!q) return true;
+    return [v.Company_Name, v.Email, v.industry, v.Category]
+      .filter(Boolean)
+      .some((val) => String(val).toLowerCase().includes(q));
+  });
+
   const handleSendEmails = async (e) => {
     e.preventDefault();
     if (selectedIds.length === 0) {
@@ -310,16 +409,23 @@ export default function VendorEmailSender() {
   return (
     <AdminLayout
       title="Vendor Email Dispatch Center"
-      subtitle="Filter target vendors, customize templates, and dispatch branded communications"
+      // subtitle="Filter target vendors, customize templates, and dispatch branded communications"
       activeKey="email-dispatch"
       headerActions={
         <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
           <button
             type="button"
+            onClick={openVendorEmailManager}
+            style={{ ...styles.saveTemplateTopBtn, background: "#062F63", color: "#fff", borderColor: "#062F63" }}
+          >
+            Update Vendor Email
+          </button>
+          <button
+            type="button"
             onClick={() => setShowTemplateDrawer(true)}
             style={{ ...styles.saveTemplateTopBtn, background: "#0E7C86", color: "#fff" }}
           >
-            <IconTemplate /> Saved Templates ({savedTemplates.length})
+            Saved Templates ({savedTemplates.length})
           </button>
           <button
             type="button"
@@ -524,6 +630,165 @@ export default function VendorEmailSender() {
         </div>
       </div>
 
+      {/* VENDOR EMAIL UPDATE WINDOW */}
+      {showVendorEmailManager && (
+        <div style={styles.modalBackdrop} role="dialog" aria-modal="true" aria-label="Update Vendor Email Window">
+          <div style={styles.vendorManagerCard}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #E4E7E9', paddingBottom: '12px', marginBottom: '14px', gap: '12px' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700, color: '#062F63' }}>
+                  Update Vendor Email (Potential Vendors)
+                </h3>
+                <p style={{ margin: '3px 0 0', fontSize: '12.5px', color: '#5B6570' }}>
+                  All vendors ({filteredManageVendors.length}) — click Edit Email to update a vendor email address
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close update vendor email window"
+                onClick={() => setShowVendorEmailManager(false)}
+                style={styles.closeIconBtn}
+              >
+                ✕
+              </button>
+            </div>
+
+            {emailUpdateFeedback && (
+              <div style={{
+                padding: '10px 12px',
+                marginBottom: '12px',
+                borderRadius: '8px',
+                fontSize: '13px',
+                background: emailUpdateFeedback.type === 'success' ? '#E3F3E8' : '#FBEAE9',
+                color: emailUpdateFeedback.type === 'success' ? '#1E7B45' : '#C4362E',
+                border: `1px solid ${emailUpdateFeedback.type === 'success' ? '#B8E7C5' : '#F1C7C4'}`
+              }}>
+                {emailUpdateFeedback.text}
+              </div>
+            )}
+
+            {editingVendor ? (
+              <form onSubmit={handleUpdateVendorEmailSubmit} style={{ background: '#F8FAFC', border: '1px solid #CBD5E1', borderRadius: '10px', padding: '16px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+                  <div>
+                    <div style={{ fontSize: '15px', fontWeight: 700, color: '#062F63' }}>{editingVendor.Company_Name}</div>
+                    <div style={{ fontSize: '12px', color: '#5B6570' }}>
+                      {editingVendor.industry ? `Industry: ${editingVendor.industry}` : 'Industry: N/A'}
+                      {' · '}
+                      {editingVendor.Category ? `Category: ${editingVendor.Category}` : 'Category: N/A'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => { setEditingVendor(null); setEmailUpdateFeedback(null); }}
+                    style={styles.cancelModalBtn}
+                  >
+                    Back to Vendor List
+                  </button>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', marginBottom: '16px' }}>
+                  <div>
+                    <label htmlFor="vendor-old-email" style={styles.label}>Old Email</label>
+                    <input
+                      id="vendor-old-email"
+                      type="text"
+                      readOnly
+                      value={editingVendor.Email || 'No email recorded'}
+                      style={{ ...styles.input, background: '#EEF2F6', color: '#475569' }}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="vendor-new-email" style={styles.label}>New Email *</label>
+                    <input
+                      id="vendor-new-email"
+                      type="email"
+                      required
+                      value={newEmailInput}
+                      onChange={(e) => setNewEmailInput(e.target.value)}
+                      placeholder="Enter updated email address..."
+                      className="ap-input"
+                      style={styles.input}
+                      autoFocus
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+                  <button
+                    type="button"
+                    onClick={() => { setEditingVendor(null); setEmailUpdateFeedback(null); }}
+                    style={styles.cancelModalBtn}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={emailUpdateSaving}
+                    style={{ ...styles.primaryBtn, background: '#F45B18', opacity: emailUpdateSaving ? 0.65 : 1 }}
+                  >
+                    {emailUpdateSaving ? 'Updating...' : 'Update Email'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <>
+                <div style={{ position: 'relative', display: 'flex', alignItems: 'center', marginBottom: '12px' }}>
+                  <IconSearch color="#788693" style={{ position: 'absolute', left: '10px' }} />
+                  <input
+                    type="text"
+                    placeholder="Search vendor by company name, email, industry, or category..."
+                    value={manageSearch}
+                    onChange={(e) => setManageSearch(e.target.value)}
+                    className="ap-input"
+                    style={{ width: '100%', padding: '9px 10px 9px 32px', borderRadius: '7px', border: '1px solid #D8DCE0', fontSize: '13px', background: '#fff' }}
+                  />
+                </div>
+
+                <div style={{ maxHeight: '420px', overflowY: 'auto', overflowX: 'auto', border: '1px solid #E4E7E9', borderRadius: '8px' }}>
+                  {manageLoading ? (
+                    <div style={{ textAlign: 'center', padding: '40px 0', color: '#9AA5AF', fontSize: '13.5px' }}>Loading vendors...</div>
+                  ) : filteredManageVendors.length === 0 ? (
+                    <div style={{ textAlign: 'center', padding: '40px 0', color: '#9AA5AF', fontSize: '13.5px' }}>No matching vendors found.</div>
+                  ) : (
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px', textAlign: 'left' }}>
+                      <thead>
+                        <tr style={{ background: '#FAFBFB', borderBottom: '1px solid #E4E7E9', color: '#475569', position: 'sticky', top: 0 }}>
+                          <th style={styles.tableTh}>Company Name</th>
+                          <th style={styles.tableTh}>Email</th>
+                          <th style={styles.tableTh}>Industry</th>
+                          <th style={styles.tableTh}>Category</th>
+                          <th style={{ ...styles.tableTh, textAlign: 'right' }}>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredManageVendors.map((v) => (
+                          <tr key={v.Id} style={{ borderBottom: '1px solid #F1F5F9' }}>
+                            <td style={{ ...styles.tableTd, fontWeight: 600, color: '#14181C' }}>{v.Company_Name || '-'}</td>
+                            <td style={{ ...styles.tableTd, color: '#334155' }}>{v.Email || 'No Email Listed'}</td>
+                            <td style={styles.tableTd}>{v.industry || '-'}</td>
+                            <td style={styles.tableTd}>{v.Category || '-'}</td>
+                            <td style={{ ...styles.tableTd, textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditVendorEmail(v)}
+                                style={styles.editEmailRowBtn}
+                              >
+                                Edit Email
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* TEMPLATE DRAWER */}
       {showTemplateDrawer && (
         <div style={styles.modalBackdrop}>
@@ -648,6 +913,10 @@ const styles = {
   tokenBtn: { background: "#F2F4F5", border: "1px solid #D8DCE0", color: "#3C4550", padding: "4px 9px", borderRadius: "5px", fontSize: "11.5px", cursor: "pointer", fontWeight: 500 },
   modalBackdrop: { position: 'fixed', top: 0, left: 0, width: '100vw', height: '100vh', background: 'rgba(0,0,0,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999 },
   drawerCard: { background: '#fff', width: '90%', maxWidth: '520px', borderRadius: '12px', padding: '20px', boxShadow: '0 10px 25px rgba(0,0,0,0.15)' },
+  vendorManagerCard: { background: '#fff', width: '94%', maxWidth: '880px', maxHeight: '90vh', overflowY: 'auto', borderRadius: '12px', padding: '20px', boxShadow: '0 14px 36px rgba(0,0,0,0.22)' },
+  tableTh: { padding: '10px 12px', fontWeight: 700, fontSize: '12px', whiteSpace: 'nowrap' },
+  tableTd: { padding: '10px 12px', color: '#475569', verticalAlign: 'middle' },
+  editEmailRowBtn: { background: '#0E7C86', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' },
   modalCard: { background: '#fff', width: '90%', maxWidth: '440px', borderRadius: '12px', padding: '20px', boxShadow: '0 10px 25px rgba(0,0,0,0.15)' },
   closeIconBtn: { background: 'transparent', border: 'none', fontSize: '18px', cursor: 'pointer', color: '#788693' },
   templateItemCard: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px', background: '#FAFBFB', border: '1px solid #E4E7E9', borderRadius: '8px' },
